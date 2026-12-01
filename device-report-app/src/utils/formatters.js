@@ -76,6 +76,58 @@ export function formatDataSize(bytes) {
 }
 
 /**
+ * Formats milliseconds into human-readable uptime duration (Xd Xh Xm Xs).
+ * @param {unknown} ms
+ * @returns {string}
+ */
+export function formatDurationMs(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
+    return NOT_AVAILABLE;
+  }
+
+  const totalSeconds = Math.floor(ms / 1000);
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+
+  const parts = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0 || days > 0) parts.push(`${String(hours).padStart(2, '0')}h`);
+  if (minutes > 0 || hours > 0 || days > 0) parts.push(`${String(minutes).padStart(2, '0')}m`);
+  parts.push(`${String(seconds).padStart(2, '0')}s`);
+  return parts.join(' ');
+}
+
+/**
+ * Formats Wi-Fi frequency in MHz with band label (2.4 GHz / 5 GHz / 6 GHz).
+ * @param {unknown} mhz
+ * @returns {string}
+ */
+export function formatFrequencyMhz(mhz) {
+  if (typeof mhz !== 'number' || !Number.isFinite(mhz) || mhz <= 0) {
+    return NOT_AVAILABLE;
+  }
+  let band = '';
+  if (mhz >= 2400 && mhz < 2500) band = ' (2.4 GHz)';
+  else if (mhz >= 5000 && mhz < 5925) band = ' (5 GHz)';
+  else if (mhz >= 5925 && mhz <= 7125) band = ' (6 GHz)';
+  return `${Math.round(mhz)} MHz${band}`;
+}
+
+/**
+ * Formats signal strength in dBm.
+ * @param {unknown} dbm
+ * @returns {string}
+ */
+export function formatDbm(dbm) {
+  if (typeof dbm !== 'number' || !Number.isFinite(dbm)) {
+    return NOT_AVAILABLE;
+  }
+  return `${Math.round(dbm)} dBm`;
+}
+
+/**
  * Formats a Date, timestamp, or ISO string into readable local date/time.
  * @param {unknown} value
  * @returns {string}
@@ -228,21 +280,30 @@ export function formatPermissionResponse(permission) {
 }
 
 /**
- * Formats Expo NetworkStateType values into human-readable labels.
+ * Formats Expo NetworkStateType / NetInfoStateType values into human-readable labels.
  * @param {unknown} type
  * @returns {string}
  */
 export function formatNetworkType(type) {
   const labels = {
     WIFI: 'Wi-Fi',
+    wifi: 'Wi-Fi',
     CELLULAR: 'Cellular',
+    cellular: 'Cellular',
     BLUETOOTH: 'Bluetooth',
+    bluetooth: 'Bluetooth',
     ETHERNET: 'Ethernet',
+    ethernet: 'Ethernet',
     WIMAX: 'WiMAX',
+    wimax: 'WiMAX',
     VPN: 'VPN',
+    vpn: 'VPN',
     NONE: 'None',
+    none: 'None',
     UNKNOWN: 'Unknown',
+    unknown: 'Unknown',
     OTHER: 'Other',
+    other: 'Other',
   };
 
   if (typeof type === 'string' && labels[type]) {

@@ -16,13 +16,27 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+function formatRuntimeModeLabel(runtimeMode) {
+  if (runtimeMode === 'native') {
+    return 'Native Development Build';
+  }
+  if (runtimeMode === 'expo-go') {
+    return 'Expo Go';
+  }
+  if (runtimeMode === 'standalone') {
+    return 'Standalone Build';
+  }
+  return null;
+}
+
 /**
  * Generates printable HTML markup from a device report.
- * @param {{ generatedAt: string, sections: Array<{ title: string, rows: Array<{ label: string, value: string }> }> }} report
+ * @param {{ generatedAt: string, runtimeMode?: string, sections: Array<{ title: string, rows: Array<{ label: string, value: string }> }> }} report
  * @returns {string}
  */
 export function createReportHtml(report) {
   const generatedLabel = formatTimestamp(report.generatedAt);
+  const runtimeLabel = formatRuntimeModeLabel(report.runtimeMode);
   const sectionsMarkup = report.sections
     .map(
       (section) => `
@@ -86,18 +100,18 @@ export function createReportHtml(report) {
         font-size: 12px;
       }
       .section {
-        break-inside: avoid;
         margin-bottom: 18px;
-        page-break-inside: avoid;
       }
       h2 {
         background: #eff6ff;
         border-left: 4px solid #2563eb;
         border-radius: 4px;
+        break-after: avoid;
         color: #1e3a8a;
         font-size: 15px;
         margin: 0 0 8px 0;
         padding: 7px 10px;
+        page-break-after: avoid;
       }
       table {
         border-collapse: collapse;
@@ -131,7 +145,7 @@ export function createReportHtml(report) {
     <header>
       <h1>Diagno</h1>
       <p class="subtitle">Device Information &amp; Diagnostics Report</p>
-      <div class="generated">Generated: ${escapeHtml(generatedLabel)}</div>
+      <div class="generated">Generated: ${escapeHtml(generatedLabel)}${runtimeLabel ? ` · Mode: ${escapeHtml(runtimeLabel)}` : ''} · Categories: ${report.sections.length}</div>
     </header>
     ${sectionsMarkup}
   </body>
@@ -273,9 +287,12 @@ export async function exportReportAsJson(report) {
 
   const exportPayload = {
     app: 'Diagno',
+    runtimeMode: report.runtimeMode || null,
     generatedAt: report.generatedAt,
     generatedAtLocal: formatTimestamp(report.generatedAt),
-    sections: report.sections.map(({ title, rows }) => ({
+    sections: report.sections.map(({ id, group, title, rows }) => ({
+      ...(id ? { id } : {}),
+      ...(group ? { group } : {}),
       title,
       rows: rows.map(({ label, value }) => ({ label, value })),
     })),

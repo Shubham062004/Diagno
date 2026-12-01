@@ -10,7 +10,11 @@
       "supportsTablet": true
     },
     "android": {
-      "permissions": ["READ_PHONE_STATE"],
+      "permissions": [
+        "READ_PHONE_STATE",
+        "ACCESS_WIFI_STATE",
+        "ACTIVITY_RECOGNITION"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -30,7 +34,9 @@
         }
       ],
       "expo-location",
-      "expo-media-library"
+      "expo-media-library",
+      "expo-localization",
+      "expo-audio"
     ]
   }
 }

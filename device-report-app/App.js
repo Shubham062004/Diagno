@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -12,6 +12,18 @@ import {
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
+import * as Cellular from 'expo-cellular';
+import * as Location from 'expo-location';
+import { Camera } from 'expo-camera';
+import { requestRecordingPermissionsAsync } from 'expo-audio';
+import {
+  Accelerometer,
+  Barometer,
+  Gyroscope,
+  LightSensor,
+  Magnetometer,
+} from 'expo-sensors';
+import * as Hinge from 'expo-hinge';
 import { createDeviceReport } from './src/utils/deviceReport';
 import { exportReportAsJson, exportReportAsPdf } from './src/utils/reportExport';
 import {
@@ -36,6 +48,8 @@ const THEME = {
   successBg: 'rgba(16, 185, 129, 0.14)',
   successBorder: 'rgba(16, 185, 129, 0.45)',
   successText: '#6ee7b7',
+  warningBg: 'rgba(245, 158, 11, 0.14)',
+  warningBorder: 'rgba(245, 158, 11, 0.4)',
   warningText: '#fbbf24',
   errorBg: 'rgba(239, 68, 68, 0.14)',
   errorBorder: 'rgba(239, 68, 68, 0.45)',
@@ -47,15 +61,70 @@ const THEME = {
 
 const DIAGNOSTIC_CATEGORIES = [
   'Device Identity',
-  'Application',
-  'Network',
-  'Cellular',
-  'Battery',
-  'Display',
+  'Hardware & SoC',
+  'CPU & Memory',
   'Storage',
+  'Battery',
+  'Display & GPU',
+  'Network & Wi-Fi',
+  'SIM & Cellular',
+  'Sensors',
+  'Camera',
+  'Android OS',
+  'Application',
+  'Location',
+  'Audio & DRM',
+  'Security',
   'Permissions',
   'Locale & Timezone',
 ];
+
+const CATEGORY_GROUPS = [
+  { id: 'all', label: 'All' },
+  { id: 'core', label: 'Core' },
+  { id: 'hardware', label: 'Hardware' },
+  { id: 'connectivity', label: 'Connectivity' },
+  { id: 'sensors_media', label: 'Sensors & Media' },
+  { id: 'system_security', label: 'System & Security' },
+];
+
+const PERMISSION_ACTIONS = [
+  {
+    id: 'cellular',
+    label: 'Phone State',
+    request: () => Cellular.requestPermissionsAsync(),
+  },
+  {
+    id: 'location',
+    label: 'Location',
+    request: () => Location.requestForegroundPermissionsAsync(),
+  },
+  {
+    id: 'camera',
+    label: 'Camera',
+    request: () => Camera.requestCameraPermissionsAsync(),
+  },
+  {
+    id: 'microphone',
+    label: 'Microphone',
+    request: () => requestRecordingPermissionsAsync(),
+  },
+];
+
+const SENSOR_POLL_INTERVAL_MS = 250;
+
+function formatRuntimeModeLabel(runtimeMode) {
+  if (runtimeMode === 'native') {
+    return { label: 'Dev Build (Native)', variant: 'ready' };
+  }
+  if (runtimeMode === 'expo-go') {
+    return { label: 'Expo Go', variant: 'info' };
+  }
+  if (runtimeMode === 'standalone') {
+    return { label: 'Standalone', variant: 'info' };
+  }
+  return null;
+}
 
 function getValueToneStyle(value) {
   if (typeof value !== 'string') {
@@ -66,7 +135,7 @@ function getValueToneStyle(value) {
     return styles.valuePositive;
   }
 
-  if (value.startsWith('Denied')) {
+  if (value.startsWith('Denied') || value.startsWith('Overheat')) {
     return styles.valueWarning;
   }
 
@@ -77,6 +146,79 @@ function getValueToneStyle(value) {
   return null;
 }
 
+function formatAxisReading(data, unit) {
+  if (!data || typeof data.x !== 'number' || typeof data.y !== 'number' || typeof data.z !== 'number') {
+    return 'Waiting...';
+  }
+  return `X ${data.x.toFixed(2)}, Y ${data.y.toFixed(2)}, Z ${data.z.toFixed(2)} ${unit}`;
+}
+
+function formatGpsSnapshotRows(snapshot) {
+  if (!snapshot) {
+    return [];
+  }
+
+  if (snapshot.error) {
+    return [{ label: 'GPS status', value: snapshot.error }];
+  }
+
+  const rows = [];
+  const coords = snapshot.location?.coords;
+  if (coords) {
+    rows.push({
+      label: 'Coordinates (lat, lon)',
+      value: `${coords.latitude.toFixed(6)}, ${coords.longitude.toFixed(6)}`,
+    });
+    rows.push({
+      label: 'Horizontal accuracy',
+      value: typeof coords.accuracy === 'number' ? `±${coords.accuracy.toFixed(1)} m` : NOT_AVAILABLE,
+    });
+    rows.push({
+      label: 'Altitude (WGS 84)',
+      value: typeof coords.altitude === 'number' ? `${coords.altitude.toFixed(1)} m` : NOT_AVAILABLE,
+    });
+    rows.push({
+      label: 'Speed',
+      value:
+        typeof coords.speed === 'number' && coords.speed >= 0
+          ? `${coords.speed.toFixed(2)} m/s`
+          : NOT_AVAILABLE,
+    });
+    rows.push({
+      label: 'Mocked provider',
+      value:
+        typeof snapshot.location?.mocked === 'boolean'
+          ? snapshot.location.mocked
+            ? 'Yes'
+            : 'No'
+          : NOT_AVAILABLE,
+    });
+  }
+
+  if (snapshot.heading) {
+    const mag = snapshot.heading.magHeading;
+    const trueH = snapshot.heading.trueHeading;
+    rows.push({
+      label: 'Compass heading',
+      value:
+        typeof trueH === 'number' && trueH >= 0
+          ? `${Math.round(trueH)}° True / ${Math.round(mag)}° Mag`
+          : typeof mag === 'number' && mag >= 0
+            ? `${Math.round(mag)}° Magnetic`
+            : NOT_AVAILABLE,
+    });
+  }
+
+  if (snapshot.capturedAt) {
+    rows.push({
+      label: 'Snapshot time',
+      value: formatTimestamp(snapshot.capturedAt),
+    });
+  }
+
+  return rows;
+}
+
 function ProgressBar({ ratio, color }) {
   if (typeof ratio !== 'number' || !Number.isFinite(ratio)) {
     return null;
@@ -84,13 +226,17 @@ function ProgressBar({ ratio, color }) {
 
   const clampedPct = Math.min(100, Math.max(0, Math.round(ratio * 100)));
   return (
-    <View style={styles.progressTrack} accessibilityRole="progressbar" accessibilityValue={{ now: clampedPct, min: 0, max: 100 }}>
+    <View
+      style={styles.progressTrack}
+      accessibilityRole="progressbar"
+      accessibilityValue={{ now: clampedPct, min: 0, max: 100 }}
+    >
       <View style={[styles.progressFill, { width: `${clampedPct}%`, backgroundColor: color }]} />
     </View>
   );
 }
 
-function Header({ statusLabel, statusVariant }) {
+function Header({ statusLabel, statusVariant, runtimeBadge }) {
   const pillStyle =
     statusVariant === 'error'
       ? styles.pillError
@@ -109,8 +255,20 @@ function Header({ statusLabel, statusVariant }) {
         </View>
         <Text style={styles.subtitle}>Device Information & Diagnostics</Text>
       </View>
-      <View style={[styles.statusPill, pillStyle]}>
-        <Text style={styles.statusPillText}>{statusLabel}</Text>
+      <View style={styles.headerPills}>
+        {runtimeBadge ? (
+          <View
+            style={[
+              styles.statusPill,
+              runtimeBadge.variant === 'ready' ? styles.pillReady : styles.pillBusy,
+            ]}
+          >
+            <Text style={styles.statusPillText}>{runtimeBadge.label}</Text>
+          </View>
+        ) : null}
+        <View style={[styles.statusPill, pillStyle]}>
+          <Text style={styles.statusPillText}>{statusLabel}</Text>
+        </View>
       </View>
     </View>
   );
@@ -197,7 +355,22 @@ function FeedbackBanner({ feedback, onDismiss }) {
   );
 }
 
-function SummaryStrip({ report }) {
+function RuntimeModeNotice({ runtimeMode }) {
+  if (runtimeMode !== 'expo-go') {
+    return null;
+  }
+
+  return (
+    <View style={styles.runtimeNotice}>
+      <Text style={styles.runtimeNoticeTitle}>Expo Go Mode Active</Text>
+      <Text style={styles.runtimeNoticeText}>
+        Deep Android APIs (SoC, live RAM/thermal, battery temperature/current, Camera2 lenses, Widevine DRM, full sensor list, Wi-Fi DNS/RSSI) unlock automatically when built with a Development Build.
+      </Text>
+    </View>
+  );
+}
+
+function SummaryStrip({ report, isNarrowScreen }) {
   if (!report) {
     return null;
   }
@@ -211,26 +384,274 @@ function SummaryStrip({ report }) {
       ? `${Math.round(report.metrics.storageUsedRatio * 100)}% used`
       : 'N/A';
   const networkLabel = report.metrics?.networkType || 'N/A';
+  const gpuLabel = report.metrics?.gpuRenderer || 'N/A';
+  const sensorsLabel =
+    typeof report.metrics?.sensorCount === 'number'
+      ? String(report.metrics.sensorCount)
+      : 'N/A';
+  const bioLabel = report.metrics?.biometricsSummary || 'N/A';
 
   const items = [
     { label: 'Battery', value: batteryPct },
     { label: 'Storage', value: storagePct },
     { label: 'Network', value: networkLabel },
+    { label: 'GPU', value: gpuLabel },
+    { label: 'Sensors', value: sensorsLabel },
+    { label: 'Biometrics', value: bioLabel },
   ];
 
   return (
     <View style={styles.summaryStrip}>
       {items.map((item) => (
-        <View key={item.label} style={styles.summaryChip}>
+        <View
+          key={item.label}
+          style={[
+            styles.summaryChip,
+            isNarrowScreen ? styles.summaryChipNarrow : styles.summaryChipRegular,
+          ]}
+        >
           <Text style={styles.summaryChipLabel}>{item.label}</Text>
-          <Text style={styles.summaryChipValue}>{item.value}</Text>
+          <Text style={styles.summaryChipValue} numberOfLines={2}>
+            {item.value}
+          </Text>
         </View>
       ))}
     </View>
   );
 }
 
-function ReportSectionCard({ section, metrics, isNarrowScreen }) {
+function CategoryFilterBar({
+  sections,
+  activeGroup,
+  onSelectGroup,
+  visibleCount,
+  allCollapsed,
+  onToggleCollapseAll,
+}) {
+  const groupCounts = useMemo(() => {
+    const counts = { all: sections.length };
+    for (const section of sections) {
+      const groupId = section.group || 'core';
+      counts[groupId] = (counts[groupId] || 0) + 1;
+    }
+    return counts;
+  }, [sections]);
+
+  return (
+    <View style={styles.filterContainer}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterScrollContent}
+      >
+        {CATEGORY_GROUPS.map((group) => {
+          const isSelected = activeGroup === group.id;
+          const count = groupCounts[group.id] || 0;
+          return (
+            <TouchableOpacity
+              key={group.id}
+              accessibilityRole="button"
+              accessibilityState={{ selected: isSelected }}
+              activeOpacity={0.8}
+              onPress={() => onSelectGroup(group.id)}
+              style={[styles.filterChip, isSelected && styles.filterChipActive]}
+            >
+              <Text style={[styles.filterChipText, isSelected && styles.filterChipTextActive]}>
+                {group.label} ({count})
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+      </ScrollView>
+
+      <View style={styles.filterMetaRow}>
+        <Text style={styles.filterMetaText}>
+          Showing {visibleCount} of {sections.length} categories
+        </Text>
+        <TouchableOpacity
+          accessibilityRole="button"
+          activeOpacity={0.75}
+          onPress={onToggleCollapseAll}
+          style={styles.collapseAllButton}
+        >
+          <Text style={styles.collapseAllText}>
+            {allCollapsed ? 'Expand All' : 'Collapse All'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+function LiveSensorsCard({ isStreaming, readings, availability, onToggleStream }) {
+  const sensorRows = [
+    {
+      label: 'Accelerometer',
+      value: availability.accel === false ? NOT_AVAILABLE : formatAxisReading(readings.accel, 'g'),
+    },
+    {
+      label: 'Gyroscope',
+      value: availability.gyro === false ? NOT_AVAILABLE : formatAxisReading(readings.gyro, 'rad/s'),
+    },
+    {
+      label: 'Magnetometer',
+      value: availability.mag === false ? NOT_AVAILABLE : formatAxisReading(readings.mag, 'µT'),
+    },
+    {
+      label: 'Barometer',
+      value:
+        availability.baro === false
+          ? NOT_AVAILABLE
+          : typeof readings.baro?.pressure === 'number'
+            ? `${readings.baro.pressure.toFixed(1)} hPa`
+            : 'Waiting...',
+    },
+    {
+      label: 'Ambient Light',
+      value:
+        availability.light === false
+          ? NOT_AVAILABLE
+          : typeof readings.light?.illuminance === 'number'
+            ? `${readings.light.illuminance.toFixed(1)} lx`
+            : 'Waiting...',
+    },
+    {
+      label: 'Foldable Hinge',
+      value:
+        availability.hinge === false
+          ? NOT_AVAILABLE
+          : readings.hinge
+            ? `${readings.hinge.status} (${Math.round(readings.hinge.angle)}°)`
+            : 'Waiting...',
+    },
+  ];
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.cardHeader}>
+        <View style={styles.liveTitleGroup}>
+          <Text style={styles.sectionTitle}>Live Sensor Stream</Text>
+          <Text style={styles.liveSubCaption}>
+            {isStreaming ? 'Sampling at 4 Hz (250 ms)' : 'Opt-in real-time hardware telemetry'}
+          </Text>
+        </View>
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityState={{ selected: isStreaming }}
+          activeOpacity={0.8}
+          onPress={onToggleStream}
+          style={[styles.inlineActionBtn, isStreaming && styles.inlineActionBtnDanger]}
+        >
+          <Text style={styles.inlineActionBtnText}>
+            {isStreaming ? 'Stop Stream' : 'Start Live'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {isStreaming ? (
+        <View style={styles.rowsContainer}>
+          {sensorRows.map((row, index) => (
+            <View
+              key={row.label}
+              style={[styles.dataRow, index === 0 && styles.dataRowFirst]}
+            >
+              <Text style={styles.label}>{row.label}</Text>
+              <Text selectable style={[styles.value, getValueToneStyle(row.value)]}>
+                {row.value}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function LocationLiveFooter({ gpsSnapshot, gpsLoading, disabled, onRunGpsSnapshot }) {
+  const gpsRows = formatGpsSnapshotRows(gpsSnapshot);
+
+  return (
+    <View style={styles.cardFooter}>
+      <View style={styles.footerActionHeader}>
+        <Text style={styles.footerLabel}>ON-DEMAND GPS &amp; COMPASS</Text>
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityState={{ disabled, busy: gpsLoading }}
+          activeOpacity={0.8}
+          disabled={disabled}
+          onPress={onRunGpsSnapshot}
+          style={[styles.inlineActionBtn, disabled && styles.buttonDisabled]}
+        >
+          {gpsLoading ? (
+            <ActivityIndicator color="#ffffff" size="small" />
+          ) : (
+            <Text style={styles.inlineActionBtnText}>
+              {gpsSnapshot ? 'Refresh GPS Fix' : 'Check GPS & Heading'}
+            </Text>
+          )}
+        </TouchableOpacity>
+      </View>
+
+      {gpsRows.length > 0 ? (
+        <View style={styles.footerResultBox}>
+          {gpsRows.map((row, index) => (
+            <View
+              key={row.label}
+              style={[styles.dataRow, index === 0 && styles.dataRowFirst]}
+            >
+              <Text style={styles.label}>{row.label}</Text>
+              <Text selectable style={[styles.value, getValueToneStyle(row.value)]}>
+                {row.value}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function PermissionsActionFooter({ busyPermissionId, isBusy, onRequestPermission }) {
+  return (
+    <View style={styles.cardFooter}>
+      <Text style={styles.footerLabel}>REQUEST OPTIONAL PERMISSIONS</Text>
+      <Text style={styles.footerHint}>
+        Granting permissions unlocks carrier generation, Wi-Fi SSID/BSSID, and sensor access on rescan.
+      </Text>
+      <View style={styles.permissionChipRow}>
+        {PERMISSION_ACTIONS.map((item) => {
+          const isLoading = busyPermissionId === item.id;
+          return (
+            <TouchableOpacity
+              key={item.id}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isBusy, busy: isLoading }}
+              activeOpacity={0.8}
+              disabled={isBusy}
+              onPress={() => onRequestPermission(item)}
+              style={[styles.permActionChip, isBusy && styles.buttonDisabled]}
+            >
+              {isLoading ? (
+                <ActivityIndicator color={THEME.text} size="small" />
+              ) : (
+                <Text style={styles.permActionChipText}>{item.label}</Text>
+              )}
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
+function ReportSectionCard({
+  section,
+  metrics,
+  isNarrowScreen,
+  collapsed,
+  onToggleCollapse,
+  extraFooter,
+}) {
   const showBatteryBar = section.id === 'battery' && typeof metrics?.batteryRatio === 'number';
   const showStorageBar = section.id === 'storage' && typeof metrics?.storageUsedRatio === 'number';
   const storageBarColor =
@@ -240,47 +661,62 @@ function ReportSectionCard({ section, metrics, isNarrowScreen }) {
 
   return (
     <View style={styles.card}>
-      <View style={styles.cardHeader}>
+      <TouchableOpacity
+        accessibilityRole="button"
+        accessibilityState={{ expanded: !collapsed }}
+        activeOpacity={0.75}
+        onPress={onToggleCollapse}
+        style={[styles.cardHeader, !collapsed && styles.cardHeaderExpanded]}
+      >
         <Text style={styles.sectionTitle}>{section.title}</Text>
-        <View style={styles.countBadge}>
-          <Text style={styles.countBadgeText}>{section.rows.length}</Text>
+        <View style={styles.cardHeaderRight}>
+          <View style={styles.countBadge}>
+            <Text style={styles.countBadgeText}>{section.rows.length}</Text>
+          </View>
+          <Text style={styles.collapseChevron}>{collapsed ? 'Show' : 'Hide'}</Text>
         </View>
-      </View>
+      </TouchableOpacity>
 
-      {showBatteryBar ? <ProgressBar ratio={metrics.batteryRatio} color={batteryBarColor} /> : null}
-      {showStorageBar ? <ProgressBar ratio={metrics.storageUsedRatio} color={storageBarColor} /> : null}
+      {!collapsed ? (
+        <>
+          {showBatteryBar ? <ProgressBar ratio={metrics.batteryRatio} color={batteryBarColor} /> : null}
+          {showStorageBar ? <ProgressBar ratio={metrics.storageUsedRatio} color={storageBarColor} /> : null}
 
-      <View style={styles.rowsContainer}>
-        {section.rows.map((row, index) => {
-          const stackRow =
-            isNarrowScreen || row.value.length > 32 || row.label.length > 26;
+          <View style={styles.rowsContainer}>
+            {section.rows.map((row, index) => {
+              const stackRow =
+                isNarrowScreen || row.value.length > 30 || row.label.length > 26;
 
-          return (
-            <View
-              key={`${section.id}-${row.label}`}
-              style={[
-                styles.dataRow,
-                index === 0 && styles.dataRowFirst,
-                stackRow && styles.dataRowStacked,
-              ]}
-            >
-              <Text style={[styles.label, stackRow && styles.labelStacked]}>
-                {row.label}
-              </Text>
-              <Text
-                selectable
-                style={[
-                  styles.value,
-                  stackRow && styles.valueStacked,
-                  getValueToneStyle(row.value),
-                ]}
-              >
-                {row.value}
-              </Text>
-            </View>
-          );
-        })}
-      </View>
+              return (
+                <View
+                  key={`${section.id}-${index}-${row.label}`}
+                  style={[
+                    styles.dataRow,
+                    index === 0 && styles.dataRowFirst,
+                    stackRow && styles.dataRowStacked,
+                  ]}
+                >
+                  <Text style={[styles.label, stackRow && styles.labelStacked]}>
+                    {row.label}
+                  </Text>
+                  <Text
+                    selectable
+                    style={[
+                      styles.value,
+                      stackRow && styles.valueStacked,
+                      getValueToneStyle(row.value),
+                    ]}
+                  >
+                    {row.value}
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+
+          {extraFooter || null}
+        </>
+      ) : null}
     </View>
   );
 }
@@ -290,8 +726,7 @@ function EmptyStateCard() {
     <View style={styles.emptyCard}>
       <Text style={styles.emptyTitle}>Ready to Inspect Your Device</Text>
       <Text style={styles.emptyDescription}>
-        Tap Check Device above to collect live hardware, system, network, storage, and permission
-        diagnostics in a structured report.
+        Tap Check Device above to inspect hardware specs, CPU/RAM, storage, battery, GPU, network, sensors, camera capabilities, security, and permissions.
       </Text>
       <View style={styles.categoryTagList}>
         {DIAGNOSTIC_CATEGORIES.map((category) => (
@@ -312,21 +747,126 @@ function DiagnoScreen() {
   const [loading, setLoading] = useState(false);
   const [scanError, setScanError] = useState(null);
   const [exporting, setExporting] = useState(null);
-  const [exportFeedback, setExportFeedback] = useState(null);
+  const [feedback, setFeedback] = useState(null);
+
+  const [activeGroup, setActiveGroup] = useState('all');
+  const [collapsedIds, setCollapsedIds] = useState({});
+
+  const [gpsLoading, setGpsLoading] = useState(false);
+  const [gpsSnapshot, setGpsSnapshot] = useState(null);
+  const [busyPermissionId, setBusyPermissionId] = useState(null);
+
+  const [sensorsStreaming, setSensorsStreaming] = useState(false);
+  const [sensorReadings, setSensorReadings] = useState({});
+  const [sensorAvailability, setSensorAvailability] = useState({});
 
   const isMountedRef = useRef(true);
   const operationLockRef = useRef(false);
+  const sensorSubsRef = useRef([]);
+  const sensorSessionIdRef = useRef(0);
+
+  const stopSensorStream = useCallback(() => {
+    sensorSessionIdRef.current += 1;
+    for (const sub of sensorSubsRef.current) {
+      try {
+        sub?.remove?.();
+      } catch {
+        // Ignore listener removal errors during cleanup.
+      }
+    }
+    sensorSubsRef.current = [];
+    if (isMountedRef.current) {
+      setSensorsStreaming(false);
+    }
+  }, []);
 
   useEffect(() => {
     SystemUI.setBackgroundColorAsync(THEME.bg).catch(() => {});
     return () => {
       isMountedRef.current = false;
+      stopSensorStream();
     };
-  }, []);
+  }, [stopSensorStream]);
 
   const isNarrowScreen = width < 360;
   const isVeryNarrowScreen = width < 320;
   const horizontalPadding = width >= 600 ? 28 : 16;
+
+  const handleToggleSensorStream = async () => {
+    if (sensorsStreaming) {
+      stopSensorStream();
+      return;
+    }
+
+    const sessionId = ++sensorSessionIdRef.current;
+    setSensorsStreaming(true);
+    setSensorReadings({});
+
+    const checkAvail = async (fn) => {
+      try {
+        return Boolean(await fn());
+      } catch {
+        return false;
+      }
+    };
+
+    const [accel, gyro, mag, baro, light] = await Promise.all([
+      checkAvail(() => Accelerometer.isAvailableAsync()),
+      checkAvail(() => Gyroscope.isAvailableAsync()),
+      checkAvail(() => Magnetometer.isAvailableAsync()),
+      checkAvail(() => Barometer.isAvailableAsync()),
+      checkAvail(() => LightSensor.isAvailableAsync()),
+    ]);
+    let hinge = false;
+    try {
+      hinge = Boolean(Hinge.isAvailable());
+    } catch {
+      hinge = false;
+    }
+
+    if (!isMountedRef.current || sensorSessionIdRef.current !== sessionId) {
+      return;
+    }
+
+    setSensorAvailability({ accel, gyro, mag, baro, light, hinge });
+
+    const subscribeSensor = (sensorModule, key, available) => {
+      if (!available) return;
+      try {
+        sensorModule.setUpdateInterval(SENSOR_POLL_INTERVAL_MS);
+        const sub = sensorModule.addListener((reading) => {
+          if (!isMountedRef.current || sensorSessionIdRef.current !== sessionId) {
+            return;
+          }
+          setSensorReadings((prev) => ({ ...prev, [key]: reading }));
+        });
+        sensorSubsRef.current.push(sub);
+      } catch {
+        // Ignore unavailable native sensor listeners.
+      }
+    };
+
+    subscribeSensor(Accelerometer, 'accel', accel);
+    subscribeSensor(Gyroscope, 'gyro', gyro);
+    subscribeSensor(Magnetometer, 'mag', mag);
+    subscribeSensor(Barometer, 'baro', baro);
+    subscribeSensor(LightSensor, 'light', light);
+
+    if (hinge) {
+      try {
+        setSensorReadings((prev) => ({ ...prev, hinge: Hinge.getHinge() }));
+        const sub = Hinge.addHingeListener((reading) => {
+          if (!isMountedRef.current || sensorSessionIdRef.current !== sessionId) {
+            return;
+          }
+          setSensorReadings((prev) => ({ ...prev, hinge: reading }));
+        });
+        sensorSubsRef.current.push(sub);
+      } catch {
+        // Ignore unavailable hinge listener.
+      }
+    }
+  };
 
   const handleCheckDevice = async () => {
     if (operationLockRef.current) {
@@ -336,7 +876,7 @@ function DiagnoScreen() {
     operationLockRef.current = true;
     setLoading(true);
     setScanError(null);
-    setExportFeedback(null);
+    setFeedback(null);
 
     try {
       const nextReport = await createDeviceReport();
@@ -367,7 +907,7 @@ function DiagnoScreen() {
 
     operationLockRef.current = true;
     setExporting(format);
-    setExportFeedback(null);
+    setFeedback(null);
 
     try {
       const result =
@@ -381,12 +921,12 @@ function DiagnoScreen() {
 
       const formatLabel = format.toUpperCase();
       if (result.status === 'cancelled') {
-        setExportFeedback({
+        setFeedback({
           type: 'info',
           message: `${formatLabel} sharing was cancelled.`,
         });
       } else {
-        setExportFeedback({
+        setFeedback({
           type: 'success',
           message: `${formatLabel} ready (${formatDataSize(result.sizeBytes)}) — share sheet opened.`,
         });
@@ -397,7 +937,7 @@ function DiagnoScreen() {
         return;
       }
       const message = getErrorMessage(error);
-      setExportFeedback({
+      setFeedback({
         type: 'error',
         message: `${format.toUpperCase()} export failed: ${message}`,
       });
@@ -410,7 +950,145 @@ function DiagnoScreen() {
     }
   };
 
-  const isBusy = loading || exporting !== null;
+  const handleRunGpsSnapshot = async () => {
+    if (operationLockRef.current) {
+      return;
+    }
+
+    operationLockRef.current = true;
+    setGpsLoading(true);
+    setFeedback(null);
+
+    try {
+      const perm = await Location.requestForegroundPermissionsAsync();
+      if (!isMountedRef.current) return;
+
+      if (!perm?.granted) {
+        setGpsSnapshot({
+          error: 'Location permission denied — allow location in Settings to read GPS coordinates.',
+        });
+        return;
+      }
+
+      const servicesEnabled = await Location.hasServicesEnabledAsync();
+      if (!isMountedRef.current) return;
+
+      if (!servicesEnabled) {
+        setGpsSnapshot({
+          error: 'Device Location / GPS services are turned OFF.',
+        });
+        return;
+      }
+
+      const [posResult, headingResult] = await Promise.allSettled([
+        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+        Location.getHeadingAsync(),
+      ]);
+
+      if (!isMountedRef.current) return;
+
+      if (posResult.status !== 'fulfilled' && headingResult.status !== 'fulfilled') {
+        setGpsSnapshot({
+          error: 'Unable to acquire a GPS fix or compass heading indoors/without signal.',
+        });
+        return;
+      }
+
+      setGpsSnapshot({
+        location: posResult.status === 'fulfilled' ? posResult.value : null,
+        heading: headingResult.status === 'fulfilled' ? headingResult.value : null,
+        capturedAt: new Date().toISOString(),
+      });
+
+      const refreshed = await createDeviceReport();
+      if (isMountedRef.current) {
+        setReport(refreshed);
+      }
+    } catch (error) {
+      if (isMountedRef.current) {
+        setGpsSnapshot({ error: getErrorMessage(error) });
+      }
+    } finally {
+      operationLockRef.current = false;
+      if (isMountedRef.current) {
+        setGpsLoading(false);
+      }
+    }
+  };
+
+  const handleRequestPermission = async (item) => {
+    if (operationLockRef.current) {
+      return;
+    }
+
+    operationLockRef.current = true;
+    setBusyPermissionId(item.id);
+
+    try {
+      const response = await item.request();
+      if (!isMountedRef.current) return;
+
+      const updatedReport = await createDeviceReport();
+      if (!isMountedRef.current) return;
+
+      setReport(updatedReport);
+      setFeedback({
+        type: response?.granted ? 'success' : 'info',
+        message: response?.granted
+          ? `${item.label} permission granted — report refreshed.`
+          : `${item.label} permission status: ${response?.status || 'denied'}.`,
+      });
+    } catch (error) {
+      if (isMountedRef.current) {
+        setFeedback({
+          type: 'error',
+          message: `Unable to request ${item.label} permission: ${getErrorMessage(error)}`,
+        });
+      }
+    } finally {
+      operationLockRef.current = false;
+      if (isMountedRef.current) {
+        setBusyPermissionId(null);
+      }
+    }
+  };
+
+  const filteredSections = useMemo(() => {
+    if (!report?.sections) {
+      return [];
+    }
+    if (activeGroup === 'all') {
+      return report.sections;
+    }
+    return report.sections.filter((section) => section.group === activeGroup);
+  }, [report, activeGroup]);
+
+  const allCollapsed = useMemo(() => {
+    if (filteredSections.length === 0) {
+      return false;
+    }
+    return filteredSections.every((section) => Boolean(collapsedIds[section.id]));
+  }, [filteredSections, collapsedIds]);
+
+  const handleToggleCollapseSection = (sectionId) => {
+    setCollapsedIds((prev) => ({
+      ...prev,
+      [sectionId]: !prev[sectionId],
+    }));
+  };
+
+  const handleToggleCollapseAll = () => {
+    const nextValue = !allCollapsed;
+    setCollapsedIds((prev) => {
+      const next = { ...prev };
+      for (const section of filteredSections) {
+        next[section.id] = nextValue;
+      }
+      return next;
+    });
+  };
+
+  const isBusy = loading || exporting !== null || gpsLoading || busyPermissionId !== null;
   const exportsDisabled = !report || isBusy;
 
   const headerStatus = loading
@@ -422,6 +1100,9 @@ function DiagnoScreen() {
         : report
           ? { label: 'Report Ready', variant: 'ready' }
           : { label: 'Idle', variant: 'idle' };
+
+  const runtimeBadge = report ? formatRuntimeModeLabel(report.runtimeMode) : null;
+  const showLiveSensorsCard = Boolean(report) && (activeGroup === 'all' || activeGroup === 'sensors_media');
 
   return (
     <View style={styles.screen}>
@@ -440,7 +1121,11 @@ function DiagnoScreen() {
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.innerColumn}>
-          <Header statusLabel={headerStatus.label} statusVariant={headerStatus.variant} />
+          <Header
+            statusLabel={headerStatus.label}
+            statusVariant={headerStatus.variant}
+            runtimeBadge={runtimeBadge}
+          />
 
           <View style={styles.controlCard}>
             <TouchableOpacity
@@ -483,8 +1168,8 @@ function DiagnoScreen() {
           </View>
 
           <FeedbackBanner
-            feedback={exportFeedback}
-            onDismiss={() => setExportFeedback(null)}
+            feedback={feedback}
+            onDismiss={() => setFeedback(null)}
           />
 
           {scanError ? (
@@ -507,7 +1192,7 @@ function DiagnoScreen() {
               <ActivityIndicator color={THEME.primaryLight} size="large" />
               <Text style={styles.loadingTitle}>Collecting Device Diagnostics...</Text>
               <Text style={styles.loadingSubtitle}>
-                Reading hardware specs, network status, battery, storage, and permissions.
+                Reading hardware specs, SoC/GPU, network, cellular, battery, storage, sensors, and security.
               </Text>
             </View>
           ) : null}
@@ -523,15 +1208,60 @@ function DiagnoScreen() {
 
           {report ? (
             <View style={styles.reportContainer}>
-              <SummaryStrip report={report} />
-              {report.sections.map((section) => (
-                <ReportSectionCard
-                  key={section.id}
-                  section={section}
-                  metrics={report.metrics}
-                  isNarrowScreen={isNarrowScreen}
+              <RuntimeModeNotice runtimeMode={report.runtimeMode} />
+              <SummaryStrip report={report} isNarrowScreen={isNarrowScreen} />
+
+              <CategoryFilterBar
+                sections={report.sections}
+                activeGroup={activeGroup}
+                onSelectGroup={setActiveGroup}
+                visibleCount={filteredSections.length}
+                allCollapsed={allCollapsed}
+                onToggleCollapseAll={handleToggleCollapseAll}
+              />
+
+              {showLiveSensorsCard ? (
+                <LiveSensorsCard
+                  isStreaming={sensorsStreaming}
+                  readings={sensorReadings}
+                  availability={sensorAvailability}
+                  onToggleStream={handleToggleSensorStream}
                 />
-              ))}
+              ) : null}
+
+              {filteredSections.map((section) => {
+                let extraFooter = null;
+                if (section.id === 'location') {
+                  extraFooter = (
+                    <LocationLiveFooter
+                      gpsSnapshot={gpsSnapshot}
+                      gpsLoading={gpsLoading}
+                      disabled={isBusy}
+                      onRunGpsSnapshot={handleRunGpsSnapshot}
+                    />
+                  );
+                } else if (section.id === 'permissions') {
+                  extraFooter = (
+                    <PermissionsActionFooter
+                      busyPermissionId={busyPermissionId}
+                      isBusy={isBusy}
+                      onRequestPermission={handleRequestPermission}
+                    />
+                  );
+                }
+
+                return (
+                  <ReportSectionCard
+                    key={section.id}
+                    section={section}
+                    metrics={report.metrics}
+                    isNarrowScreen={isNarrowScreen}
+                    collapsed={Boolean(collapsedIds[section.id])}
+                    onToggleCollapse={() => handleToggleCollapseSection(section.id)}
+                    extraFooter={extraFooter}
+                  />
+                );
+              })}
             </View>
           ) : !loading && !scanError ? (
             <EmptyStateCard />
@@ -576,6 +1306,12 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     minWidth: 180,
   },
+  headerPills: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
   brandRow: {
     alignItems: 'center',
     flexDirection: 'row',
@@ -601,7 +1337,7 @@ const styles = StyleSheet.create({
   statusPill: {
     borderRadius: 999,
     borderWidth: 1,
-    paddingHorizontal: 12,
+    paddingHorizontal: 11,
     paddingVertical: 5,
     marginTop: 4,
   },
@@ -753,6 +1489,25 @@ const styles = StyleSheet.create({
   bannerTextInfo: {
     color: THEME.infoText,
   },
+  runtimeNotice: {
+    backgroundColor: THEME.infoBg,
+    borderColor: THEME.infoBorder,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 4,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+  },
+  runtimeNoticeTitle: {
+    color: THEME.infoText,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  runtimeNoticeText: {
+    color: THEME.textSecondary,
+    fontSize: 12,
+    lineHeight: 18,
+  },
   errorCard: {
     backgroundColor: THEME.errorBg,
     borderColor: THEME.errorBorder,
@@ -857,9 +1612,14 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 1,
     flexGrow: 1,
-    minWidth: 96,
     paddingHorizontal: 12,
     paddingVertical: 10,
+  },
+  summaryChipRegular: {
+    minWidth: 104,
+  },
+  summaryChipNarrow: {
+    minWidth: '45%',
   },
   summaryChipLabel: {
     color: THEME.textMuted,
@@ -869,10 +1629,57 @@ const styles = StyleSheet.create({
   },
   summaryChipValue: {
     color: THEME.text,
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
     marginTop: 3,
+  },
+  filterContainer: {
+    gap: 8,
+  },
+  filterScrollContent: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingVertical: 2,
+  },
+  filterChip: {
+    backgroundColor: THEME.surface,
+    borderColor: THEME.border,
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+  },
+  filterChipActive: {
+    backgroundColor: THEME.primary,
+    borderColor: THEME.primaryLight,
+  },
+  filterChipText: {
+    color: THEME.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  filterChipTextActive: {
+    color: '#ffffff',
+  },
+  filterMetaRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  filterMetaText: {
+    color: THEME.textMuted,
+    fontSize: 12,
+  },
+  collapseAllButton: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  collapseAllText: {
+    color: THEME.primaryLight,
+    fontSize: 12,
+    fontWeight: '600',
   },
   card: {
     backgroundColor: THEME.surface,
@@ -885,14 +1692,28 @@ const styles = StyleSheet.create({
   cardHeader: {
     alignItems: 'center',
     flexDirection: 'row',
+    gap: 10,
     justifyContent: 'space-between',
+  },
+  cardHeaderExpanded: {
     marginBottom: 10,
+  },
+  cardHeaderRight: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 8,
   },
   sectionTitle: {
     color: THEME.text,
+    flexShrink: 1,
     fontSize: 16,
     fontWeight: '700',
     letterSpacing: 0.1,
+  },
+  collapseChevron: {
+    color: THEME.primaryLight,
+    fontSize: 12,
+    fontWeight: '600',
   },
   countBadge: {
     backgroundColor: THEME.surfaceAlt,
@@ -909,6 +1730,90 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
+  },
+  liveTitleGroup: {
+    flexShrink: 1,
+  },
+  liveSubCaption: {
+    color: THEME.textMuted,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  inlineActionBtn: {
+    alignItems: 'center',
+    backgroundColor: THEME.secondaryBtn,
+    borderColor: THEME.primaryLight,
+    borderRadius: 8,
+    borderWidth: 1,
+    justifyContent: 'center',
+    minHeight: 34,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  inlineActionBtnDanger: {
+    backgroundColor: THEME.errorBg,
+    borderColor: THEME.errorBorder,
+  },
+  inlineActionBtnText: {
+    color: THEME.text,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  cardFooter: {
+    borderTopColor: THEME.borderSubtle,
+    borderTopWidth: 1,
+    gap: 8,
+    marginTop: 10,
+    paddingTop: 12,
+  },
+  footerActionHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    justifyContent: 'space-between',
+  },
+  footerLabel: {
+    color: THEME.textMuted,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+  },
+  footerHint: {
+    color: THEME.textMuted,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  footerResultBox: {
+    backgroundColor: THEME.surfaceAlt,
+    borderColor: THEME.borderSubtle,
+    borderRadius: 10,
+    borderWidth: 1,
+    marginTop: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+  },
+  permissionChipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  permActionChip: {
+    alignItems: 'center',
+    backgroundColor: THEME.secondaryBtn,
+    borderColor: THEME.border,
+    borderRadius: 8,
+    borderWidth: 1,
+    justifyContent: 'center',
+    minHeight: 34,
+    minWidth: 84,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  permActionChipText: {
+    color: THEME.text,
+    fontSize: 12,
+    fontWeight: '600',
   },
   progressTrack: {
     backgroundColor: THEME.surfaceAlt,
