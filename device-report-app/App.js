@@ -1,533 +1,977 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Dimensions,
-  PixelRatio,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
+  useWindowDimensions,
 } from 'react-native';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
-import * as Application from 'expo-application';
-import * as Battery from 'expo-battery';
-import * as Brightness from 'expo-brightness';
-import { Camera } from 'expo-camera';
-import * as Cellular from 'expo-cellular';
-import * as Device from 'expo-device';
-import * as FileSystem from 'expo-file-system/legacy';
-import * as Location from 'expo-location';
-import * as MediaLibrary from 'expo-media-library';
-import * as Network from 'expo-network';
-import * as Print from 'expo-print';
-import * as Sharing from 'expo-sharing';
+import * as SystemUI from 'expo-system-ui';
+import { createDeviceReport } from './src/utils/deviceReport';
+import { exportReportAsJson, exportReportAsPdf } from './src/utils/reportExport';
+import {
+  NOT_AVAILABLE,
+  formatDataSize,
+  formatTimestamp,
+  getErrorMessage,
+} from './src/utils/formatters';
 
-const NOT_AVAILABLE = 'N/A';
+const THEME = {
+  bg: '#0f172a',
+  surface: '#1e293b',
+  surfaceAlt: '#162033',
+  border: '#334155',
+  borderSubtle: '#263349',
+  primary: '#2563eb',
+  primaryLight: '#60a5fa',
+  secondaryBtn: '#1e3a5f',
+  text: '#f8fafc',
+  textSecondary: '#cbd5e1',
+  textMuted: '#94a3b8',
+  successBg: 'rgba(16, 185, 129, 0.14)',
+  successBorder: 'rgba(16, 185, 129, 0.45)',
+  successText: '#6ee7b7',
+  warningText: '#fbbf24',
+  errorBg: 'rgba(239, 68, 68, 0.14)',
+  errorBorder: 'rgba(239, 68, 68, 0.45)',
+  errorText: '#fca5a5',
+  infoBg: 'rgba(59, 130, 246, 0.14)',
+  infoBorder: 'rgba(59, 130, 246, 0.4)',
+  infoText: '#bfdbfe',
+};
 
-function displayValue(value) {
-  if (value === null || value === undefined || value === '') {
-    return NOT_AVAILABLE;
+const DIAGNOSTIC_CATEGORIES = [
+  'Device Identity',
+  'Application',
+  'Network',
+  'Cellular',
+  'Battery',
+  'Display',
+  'Storage',
+  'Permissions',
+  'Locale & Timezone',
+];
+
+function getValueToneStyle(value) {
+  if (typeof value !== 'string') {
+    return null;
   }
 
-  if (typeof value === 'boolean') {
-    return value ? 'Yes' : 'No';
+  if (value === 'Granted' || value === 'Yes' || value === 'Full') {
+    return styles.valuePositive;
   }
 
-  return String(value);
-}
-
-async function safeRead(label, read, format = displayValue) {
-  try {
-    return format(await read());
-  } catch (error) {
-    console.warn(`Unable to read ${label} for the device report.`, error);
-    return NOT_AVAILABLE;
+  if (value.startsWith('Denied')) {
+    return styles.valueWarning;
   }
+
+  if (value.startsWith(NOT_AVAILABLE) || value === 'Not Requested') {
+    return styles.valueMuted;
+  }
+
+  return null;
 }
 
-async function readSection(title, fields) {
-  const values = await Promise.all(
-    fields.map(([label, read, format]) => safeRead(label, read, format))
-  );
+function ProgressBar({ ratio, color }) {
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) {
+    return null;
+  }
 
-  return {
-    title,
-    rows: fields.map(([label], index) => ({ label, value: values[index] })),
-  };
-}
-
-function cacheAsync(read) {
-  let promise;
-  return () => {
-    if (!promise) {
-      promise = read();
-    }
-    return promise;
-  };
-}
-
-function formatBytes(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? Math.round(value).toLocaleString()
-    : NOT_AVAILABLE;
-}
-
-function formatGigabytes(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? `${(value / 1_000_000_000).toFixed(2)} GB`
-    : NOT_AVAILABLE;
-}
-
-function permissionStatus(permission) {
-  return permission && permission.granted ? 'Granted' : 'Denied';
-}
-
-function formatBatteryLevel(level) {
-  return typeof level === 'number' && level >= 0
-    ? `${Math.round(level * 100)}%`
-    : NOT_AVAILABLE;
-}
-
-function formatBrightness(level) {
-  return typeof level === 'number' && Number.isFinite(level)
-    ? `${Math.round(level * 100)}%`
-    : NOT_AVAILABLE;
-}
-
-function formatDeviceType(value) {
-  const types = Device.DeviceType;
-  const typeNames = {
-    [types.UNKNOWN]: 'Unknown',
-    [types.PHONE]: 'Phone',
-    [types.TABLET]: 'Tablet',
-    [types.DESKTOP]: 'Desktop',
-    [types.TV]: 'TV',
-  };
-  return typeNames[value] || NOT_AVAILABLE;
-}
-
-function formatBatteryState(value) {
-  const states = Battery.BatteryState;
-  const stateNames = {
-    [states.UNKNOWN]: 'Unknown',
-    [states.UNPLUGGED]: 'Not charging',
-    [states.CHARGING]: 'Charging',
-    [states.FULL]: 'Full',
-    [states.NOT_CHARGING]: 'Connected, not charging',
-  };
-  return stateNames[value] || NOT_AVAILABLE;
-}
-
-function formatCellularGeneration(value) {
-  const generations = Cellular.CellularGeneration;
-  const generationNames = {
-    [generations.CELLULAR_2G]: '2G',
-    [generations.CELLULAR_3G]: '3G',
-    [generations.CELLULAR_4G]: '4G',
-    [generations.CELLULAR_5G]: '5G',
-  };
-  return generationNames[value] || NOT_AVAILABLE;
-}
-
-async function createDeviceReport() {
-  const getNetworkState = cacheAsync(() => Network.getNetworkStateAsync());
-  const getFreeDiskSpace = cacheAsync(() => FileSystem.getFreeDiskStorageAsync());
-  const getTotalDiskCapacity = cacheAsync(() => FileSystem.getTotalDiskCapacityAsync());
-
-  const sections = await Promise.all([
-    readSection('Device', [
-      ['Brand', () => Device.brand],
-      ['Manufacturer', () => Device.manufacturer],
-      ['Model name', () => Device.modelName],
-      ['Device name', () => Device.deviceName],
-      ['Device type', () => Device.deviceType, formatDeviceType],
-      ['OS name', () => Device.osName],
-      ['OS version', () => Device.osVersion],
-      ['OS build ID', () => Device.osBuildId],
-      ['Platform API level', () => Device.platformApiLevel],
-      ['Physical device', () => Device.isDevice],
-      ['Total memory (bytes)', () => Device.totalMemory, formatBytes],
-      ['Total memory (GB)', () => Device.totalMemory, formatGigabytes],
-      ['Device year class', () => Device.deviceYearClass],
-    ]),
-    readSection('Application', [
-      ['App name', () => Application.applicationName],
-      ['App version', () => Application.nativeApplicationVersion],
-      ['Build version', () => Application.nativeBuildVersion],
-      ['Android ID', () => Application.getAndroidId()],
-      [
-        'Installation time',
-        async () => (await Application.getInstallationTimeAsync()).toLocaleString(),
-      ],
-    ]),
-    readSection('Network', [
-      ['Connection type', async () => (await getNetworkState()).type],
-      ['Connected', async () => (await getNetworkState()).isConnected],
-      [
-        'Internet reachable',
-        async () => (await getNetworkState()).isInternetReachable,
-      ],
-      [
-        'IP address',
-        () => Network.getIpAddressAsync(),
-        (value) => (value === '0.0.0.0' ? NOT_AVAILABLE : displayValue(value)),
-      ],
-    ]),
-    readSection('Cellular', [
-      ['Carrier name', () => Cellular.getCarrierNameAsync()],
-      ['ISO country code', () => Cellular.getIsoCountryCodeAsync()],
-      ['Mobile country code', () => Cellular.getMobileCountryCodeAsync()],
-      ['Mobile network code', () => Cellular.getMobileNetworkCodeAsync()],
-      [
-        'Cellular generation',
-        () => Cellular.getCellularGenerationAsync(),
-        formatCellularGeneration,
-      ],
-    ]),
-    readSection('Battery', [
-      ['Level', () => Battery.getBatteryLevelAsync(), formatBatteryLevel],
-      ['Charging state', () => Battery.getBatteryStateAsync(), formatBatteryState],
-      ['Low power mode', () => Battery.isLowPowerModeEnabledAsync()],
-    ]),
-    readSection('Display', [
-      [
-        'Screen width (pixels)',
-        () => Math.round(Dimensions.get('screen').width * PixelRatio.get()),
-      ],
-      [
-        'Screen height (pixels)',
-        () => Math.round(Dimensions.get('screen').height * PixelRatio.get()),
-      ],
-      ['Pixel ratio', () => PixelRatio.get()],
-      ['Current brightness', () => Brightness.getBrightnessAsync(), formatBrightness],
-    ]),
-    readSection('Storage', [
-      ['Free disk space (bytes)', getFreeDiskSpace, formatBytes],
-      ['Free disk space (GB)', getFreeDiskSpace, formatGigabytes],
-      ['Total disk capacity (bytes)', getTotalDiskCapacity, formatBytes],
-      ['Total disk capacity (GB)', getTotalDiskCapacity, formatGigabytes],
-    ]),
-    readSection('Permissions', [
-      ['Camera', () => Camera.getCameraPermissionsAsync(), permissionStatus],
-      ['Location', () => Location.getForegroundPermissionsAsync(), permissionStatus],
-      [
-        'Media library',
-        () => MediaLibrary.getPermissionsAsync(false, ['photo', 'video']),
-        permissionStatus,
-      ],
-    ]),
-    readSection('Locale', [
-      ['Device timezone', () => Intl.DateTimeFormat().resolvedOptions().timeZone],
-    ]),
-  ]);
-
-  return {
-    generatedAt: new Date().toISOString(),
-    sections,
-  };
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function createReportHtml(report) {
-  const tables = report.sections
-    .map(
-      (section) => `
-        <h2>${escapeHtml(section.title)}</h2>
-        <table>
-          <tbody>
-            ${section.rows
-              .map(
-                (row) => `
-                  <tr>
-                    <th>${escapeHtml(row.label)}</th>
-                    <td>${escapeHtml(row.value)}</td>
-                  </tr>`
-              )
-              .join('')}
-          </tbody>
-        </table>`
-    )
-    .join('');
-
-  return `
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <style>
-          body { color: #0f172a; font-family: Arial, sans-serif; margin: 28px; }
-          h1 { color: #1d4ed8; margin-bottom: 4px; }
-          .generated { color: #64748b; font-size: 12px; margin-bottom: 24px; }
-          h2 { background: #e2e8f0; border-radius: 6px; font-size: 16px; padding: 8px 10px; }
-          table { border-collapse: collapse; margin-bottom: 20px; width: 100%; }
-          th, td { border-bottom: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; vertical-align: top; }
-          th { color: #334155; font-weight: 600; width: 42%; }
-          td { color: #0f172a; overflow-wrap: anywhere; }
-        </style>
-      </head>
-      <body>
-        <h1>Device Report</h1>
-        <div class="generated">Generated ${escapeHtml(report.generatedAt)}</div>
-        ${tables}
-      </body>
-    </html>`;
-}
-
-function errorMessage(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function ExportButtons({ disabled, exporting, onDownloadJson, onDownloadPdf }) {
+  const clampedPct = Math.min(100, Math.max(0, Math.round(ratio * 100)));
   return (
-    <View style={styles.exportRow}>
+    <View style={styles.progressTrack} accessibilityRole="progressbar" accessibilityValue={{ now: clampedPct, min: 0, max: 100 }}>
+      <View style={[styles.progressFill, { width: `${clampedPct}%`, backgroundColor: color }]} />
+    </View>
+  );
+}
+
+function Header({ statusLabel, statusVariant }) {
+  const pillStyle =
+    statusVariant === 'error'
+      ? styles.pillError
+      : statusVariant === 'ready'
+        ? styles.pillReady
+        : statusVariant === 'busy'
+          ? styles.pillBusy
+          : styles.pillIdle;
+
+  return (
+    <View style={styles.header}>
+      <View style={styles.headerTextGroup}>
+        <View style={styles.brandRow}>
+          <View style={styles.brandDot} />
+          <Text style={styles.title}>Diagno</Text>
+        </View>
+        <Text style={styles.subtitle}>Device Information & Diagnostics</Text>
+      </View>
+      <View style={[styles.statusPill, pillStyle]}>
+        <Text style={styles.statusPillText}>{statusLabel}</Text>
+      </View>
+    </View>
+  );
+}
+
+function ExportActions({ disabled, exporting, isStacked, onExportJson, onExportPdf }) {
+  return (
+    <View style={styles.exportSection}>
+      <Text style={styles.exportHeading}>EXPORT REPORT</Text>
+      <View style={[styles.exportRow, isStacked && styles.exportRowStacked]}>
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel="Export device report as JSON"
+          accessibilityState={{ disabled, busy: exporting === 'json' }}
+          activeOpacity={0.8}
+          disabled={disabled}
+          onPress={onExportJson}
+          style={[styles.exportButton, disabled && styles.buttonDisabled]}
+        >
+          {exporting === 'json' ? (
+            <View style={styles.buttonInlineContent}>
+              <ActivityIndicator color="#ffffff" size="small" />
+              <Text style={styles.exportButtonText}>Exporting JSON...</Text>
+            </View>
+          ) : (
+            <Text style={styles.exportButtonText}>Export JSON</Text>
+          )}
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel="Export device report as PDF"
+          accessibilityState={{ disabled, busy: exporting === 'pdf' }}
+          activeOpacity={0.8}
+          disabled={disabled}
+          onPress={onExportPdf}
+          style={[styles.exportButton, disabled && styles.buttonDisabled]}
+        >
+          {exporting === 'pdf' ? (
+            <View style={styles.buttonInlineContent}>
+              <ActivityIndicator color="#ffffff" size="small" />
+              <Text style={styles.exportButtonText}>Exporting PDF...</Text>
+            </View>
+          ) : (
+            <Text style={styles.exportButtonText}>Export PDF</Text>
+          )}
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+function FeedbackBanner({ feedback, onDismiss }) {
+  if (!feedback) {
+    return null;
+  }
+
+  const bannerStyle =
+    feedback.type === 'error'
+      ? styles.bannerError
+      : feedback.type === 'success'
+        ? styles.bannerSuccess
+        : styles.bannerInfo;
+
+  const textStyle =
+    feedback.type === 'error'
+      ? styles.bannerTextError
+      : feedback.type === 'success'
+        ? styles.bannerTextSuccess
+        : styles.bannerTextInfo;
+
+  return (
+    <View style={[styles.banner, bannerStyle]} accessibilityLiveRegion="polite">
+      <Text style={[styles.bannerMessage, textStyle]}>{feedback.message}</Text>
       <TouchableOpacity
         accessibilityRole="button"
-        disabled={disabled}
-        onPress={onDownloadJson}
-        style={[styles.exportButton, disabled && styles.buttonDisabled]}
+        accessibilityLabel="Dismiss status message"
+        hitSlop={8}
+        onPress={onDismiss}
       >
-        <Text style={styles.exportButtonText}>
-          {exporting === 'json' ? 'Sharing JSON...' : 'Download JSON'}
-        </Text>
-      </TouchableOpacity>
-      <TouchableOpacity
-        accessibilityRole="button"
-        disabled={disabled}
-        onPress={onDownloadPdf}
-        style={[styles.exportButton, disabled && styles.buttonDisabled]}
-      >
-        <Text style={styles.exportButtonText}>
-          {exporting === 'pdf' ? 'Sharing PDF...' : 'Download PDF'}
-        </Text>
+        <Text style={[styles.bannerDismiss, textStyle]}>Dismiss</Text>
       </TouchableOpacity>
     </View>
   );
 }
 
-export default function App() {
-  const [report, setReport] = useState(
-    /** @type {Awaited<ReturnType<typeof createDeviceReport>> | null} */ (null)
-  );
-  const [loading, setLoading] = useState(false);
-  const [exporting, setExporting] = useState(/** @type {'json' | 'pdf' | null} */ (null));
+function SummaryStrip({ report }) {
+  if (!report) {
+    return null;
+  }
 
-  const checkDevice = async () => {
-    setLoading(true);
-    try {
-      setReport(await createDeviceReport());
-    } catch (error) {
-      console.error('Unable to generate the device report.', error);
-      Alert.alert('Report unavailable', errorMessage(error));
-    } finally {
-      setLoading(false);
-    }
-  };
+  const batteryPct =
+    typeof report.metrics?.batteryRatio === 'number'
+      ? `${Math.round(report.metrics.batteryRatio * 100)}%`
+      : 'N/A';
+  const storagePct =
+    typeof report.metrics?.storageUsedRatio === 'number'
+      ? `${Math.round(report.metrics.storageUsedRatio * 100)}% used`
+      : 'N/A';
+  const networkLabel = report.metrics?.networkType || 'N/A';
 
-  const shareFile = async (uri, mimeType, dialogTitle) => {
-    if (!(await Sharing.isAvailableAsync())) {
-      throw new Error('The native share sheet is unavailable on this device.');
-    }
-
-    await Sharing.shareAsync(uri, { mimeType, dialogTitle });
-  };
-
-  const downloadJson = async () => {
-    if (!report) return;
-
-    setExporting('json');
-    try {
-      if (!FileSystem.documentDirectory) {
-        throw new Error('The app document directory is unavailable.');
-      }
-
-      const fileUri = `${FileSystem.documentDirectory}device-report.json`;
-      await FileSystem.writeAsStringAsync(fileUri, JSON.stringify(report, null, 2));
-      await shareFile(fileUri, 'application/json', 'Share Device Report JSON');
-    } catch (error) {
-      console.error('Unable to export the JSON report.', error);
-      Alert.alert('JSON export failed', errorMessage(error));
-    } finally {
-      setExporting(null);
-    }
-  };
-
-  const downloadPdf = async () => {
-    if (!report) return;
-
-    setExporting('pdf');
-    try {
-      const { uri } = await Print.printToFileAsync({ html: createReportHtml(report) });
-      await shareFile(uri, 'application/pdf', 'Share Device Report PDF');
-    } catch (error) {
-      console.error('Unable to export the PDF report.', error);
-      Alert.alert('PDF export failed', errorMessage(error));
-    } finally {
-      setExporting(null);
-    }
-  };
-
-  const exportsDisabled = !report || exporting !== null;
+  const items = [
+    { label: 'Battery', value: batteryPct },
+    { label: 'Storage', value: storagePct },
+    { label: 'Network', value: networkLabel },
+  ];
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <StatusBar style="light" />
-      <ScrollView contentContainerStyle={styles.content}>
-        <Text style={styles.title}>Device Report</Text>
+    <View style={styles.summaryStrip}>
+      {items.map((item) => (
+        <View key={item.label} style={styles.summaryChip}>
+          <Text style={styles.summaryChipLabel}>{item.label}</Text>
+          <Text style={styles.summaryChipValue}>{item.value}</Text>
+        </View>
+      ))}
+    </View>
+  );
+}
 
-        <ExportButtons
-          disabled={exportsDisabled}
-          exporting={exporting}
-          onDownloadJson={downloadJson}
-          onDownloadPdf={downloadPdf}
-        />
+function ReportSectionCard({ section, metrics, isNarrowScreen }) {
+  const showBatteryBar = section.id === 'battery' && typeof metrics?.batteryRatio === 'number';
+  const showStorageBar = section.id === 'storage' && typeof metrics?.storageUsedRatio === 'number';
+  const storageBarColor =
+    metrics?.storageUsedRatio >= 0.85 ? '#ef4444' : metrics?.storageUsedRatio >= 0.7 ? '#f59e0b' : '#3b82f6';
+  const batteryBarColor =
+    metrics?.batteryRatio <= 0.2 ? '#ef4444' : metrics?.batteryRatio <= 0.4 ? '#f59e0b' : '#10b981';
 
-        <TouchableOpacity
-          accessibilityRole="button"
-          disabled={loading}
-          onPress={checkDevice}
-          style={[styles.checkButton, loading && styles.buttonDisabled]}
-        >
-          {loading ? (
-            <ActivityIndicator color="#ffffff" />
-          ) : (
-            <Text style={styles.checkButtonText}>Check Device</Text>
-          )}
-        </TouchableOpacity>
+  return (
+    <View style={styles.card}>
+      <View style={styles.cardHeader}>
+        <Text style={styles.sectionTitle}>{section.title}</Text>
+        <View style={styles.countBadge}>
+          <Text style={styles.countBadgeText}>{section.rows.length}</Text>
+        </View>
+      </View>
 
-        {report ? (
-          <View style={styles.report}>
-            {report.sections.map((section) => (
-              <View key={section.title} style={styles.card}>
-                <Text style={styles.sectionTitle}>{section.title}</Text>
-                {section.rows.map((row) => (
-                  <View key={row.label} style={styles.dataRow}>
-                    <Text style={styles.label}>{row.label}</Text>
-                    <Text selectable style={styles.value}>
-                      {row.value}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            ))}
+      {showBatteryBar ? <ProgressBar ratio={metrics.batteryRatio} color={batteryBarColor} /> : null}
+      {showStorageBar ? <ProgressBar ratio={metrics.storageUsedRatio} color={storageBarColor} /> : null}
+
+      <View style={styles.rowsContainer}>
+        {section.rows.map((row, index) => {
+          const stackRow =
+            isNarrowScreen || row.value.length > 32 || row.label.length > 26;
+
+          return (
+            <View
+              key={`${section.id}-${row.label}`}
+              style={[
+                styles.dataRow,
+                index === 0 && styles.dataRowFirst,
+                stackRow && styles.dataRowStacked,
+              ]}
+            >
+              <Text style={[styles.label, stackRow && styles.labelStacked]}>
+                {row.label}
+              </Text>
+              <Text
+                selectable
+                style={[
+                  styles.value,
+                  stackRow && styles.valueStacked,
+                  getValueToneStyle(row.value),
+                ]}
+              >
+                {row.value}
+              </Text>
+            </View>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
+function EmptyStateCard() {
+  return (
+    <View style={styles.emptyCard}>
+      <Text style={styles.emptyTitle}>Ready to Inspect Your Device</Text>
+      <Text style={styles.emptyDescription}>
+        Tap Check Device above to collect live hardware, system, network, storage, and permission
+        diagnostics in a structured report.
+      </Text>
+      <View style={styles.categoryTagList}>
+        {DIAGNOSTIC_CATEGORIES.map((category) => (
+          <View key={category} style={styles.categoryTag}>
+            <Text style={styles.categoryTagText}>{category}</Text>
           </View>
-        ) : (
-          <Text style={styles.hint}>Tap Check Device to generate your report.</Text>
-        )}
+        ))}
+      </View>
+    </View>
+  );
+}
 
-        <ExportButtons
-          disabled={exportsDisabled}
-          exporting={exporting}
-          onDownloadJson={downloadJson}
-          onDownloadPdf={downloadPdf}
-        />
+function DiagnoScreen() {
+  const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+
+  const [report, setReport] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [scanError, setScanError] = useState(null);
+  const [exporting, setExporting] = useState(null);
+  const [exportFeedback, setExportFeedback] = useState(null);
+
+  const isMountedRef = useRef(true);
+  const operationLockRef = useRef(false);
+
+  useEffect(() => {
+    SystemUI.setBackgroundColorAsync(THEME.bg).catch(() => {});
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const isNarrowScreen = width < 360;
+  const isVeryNarrowScreen = width < 320;
+  const horizontalPadding = width >= 600 ? 28 : 16;
+
+  const handleCheckDevice = async () => {
+    if (operationLockRef.current) {
+      return;
+    }
+
+    operationLockRef.current = true;
+    setLoading(true);
+    setScanError(null);
+    setExportFeedback(null);
+
+    try {
+      const nextReport = await createDeviceReport();
+      if (!isMountedRef.current) {
+        return;
+      }
+      setReport(nextReport);
+    } catch (error) {
+      console.error('Unable to generate the device report.', error);
+      if (!isMountedRef.current) {
+        return;
+      }
+      const message = getErrorMessage(error);
+      setScanError(message);
+      Alert.alert('Device Scan Failed', message);
+    } finally {
+      operationLockRef.current = false;
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const handleExport = async (format) => {
+    if (!report || operationLockRef.current) {
+      return;
+    }
+
+    operationLockRef.current = true;
+    setExporting(format);
+    setExportFeedback(null);
+
+    try {
+      const result =
+        format === 'json'
+          ? await exportReportAsJson(report)
+          : await exportReportAsPdf(report);
+
+      if (!isMountedRef.current) {
+        return;
+      }
+
+      const formatLabel = format.toUpperCase();
+      if (result.status === 'cancelled') {
+        setExportFeedback({
+          type: 'info',
+          message: `${formatLabel} sharing was cancelled.`,
+        });
+      } else {
+        setExportFeedback({
+          type: 'success',
+          message: `${formatLabel} ready (${formatDataSize(result.sizeBytes)}) — share sheet opened.`,
+        });
+      }
+    } catch (error) {
+      console.error(`Unable to export ${format.toUpperCase()} report.`, error);
+      if (!isMountedRef.current) {
+        return;
+      }
+      const message = getErrorMessage(error);
+      setExportFeedback({
+        type: 'error',
+        message: `${format.toUpperCase()} export failed: ${message}`,
+      });
+      Alert.alert(`${format.toUpperCase()} Export Failed`, message);
+    } finally {
+      operationLockRef.current = false;
+      if (isMountedRef.current) {
+        setExporting(null);
+      }
+    }
+  };
+
+  const isBusy = loading || exporting !== null;
+  const exportsDisabled = !report || isBusy;
+
+  const headerStatus = loading
+    ? { label: 'Scanning', variant: 'busy' }
+    : exporting
+      ? { label: `Exporting ${exporting.toUpperCase()}`, variant: 'busy' }
+      : scanError
+        ? { label: 'Error', variant: 'error' }
+        : report
+          ? { label: 'Report Ready', variant: 'ready' }
+          : { label: 'Idle', variant: 'idle' };
+
+  return (
+    <View style={styles.screen}>
+      <StatusBar style="light" />
+      <ScrollView
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            paddingTop: Math.max(insets.top, 12) + 10,
+            paddingBottom: Math.max(insets.bottom, 16) + 20,
+            paddingLeft: Math.max(insets.left, horizontalPadding),
+            paddingRight: Math.max(insets.right, horizontalPadding),
+          },
+        ]}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.innerColumn}>
+          <Header statusLabel={headerStatus.label} statusVariant={headerStatus.variant} />
+
+          <View style={styles.controlCard}>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel={report ? 'Re-scan device information' : 'Check device information'}
+              accessibilityState={{ disabled: isBusy, busy: loading }}
+              activeOpacity={0.85}
+              disabled={isBusy}
+              onPress={handleCheckDevice}
+              style={[styles.checkButton, isBusy && styles.buttonDisabled]}
+            >
+              {loading ? (
+                <View style={styles.buttonInlineContent}>
+                  <ActivityIndicator color="#ffffff" size="small" />
+                  <Text style={styles.checkButtonText}>Scanning Device...</Text>
+                </View>
+              ) : (
+                <Text style={styles.checkButtonText}>
+                  {report ? 'Refresh Device Report' : 'Check Device'}
+                </Text>
+              )}
+            </TouchableOpacity>
+
+            <View style={styles.timestampRow}>
+              <Text style={styles.timestampLabel}>Last scan</Text>
+              <Text style={styles.timestampValue}>
+                {report ? formatTimestamp(report.generatedAt) : 'Not run yet'}
+              </Text>
+            </View>
+
+            <View style={styles.controlDivider} />
+
+            <ExportActions
+              disabled={exportsDisabled}
+              exporting={exporting}
+              isStacked={isVeryNarrowScreen}
+              onExportJson={() => handleExport('json')}
+              onExportPdf={() => handleExport('pdf')}
+            />
+          </View>
+
+          <FeedbackBanner
+            feedback={exportFeedback}
+            onDismiss={() => setExportFeedback(null)}
+          />
+
+          {scanError ? (
+            <View style={styles.errorCard}>
+              <Text style={styles.errorCardTitle}>Unable to Collect Diagnostics</Text>
+              <Text style={styles.errorCardMessage}>{scanError}</Text>
+              <TouchableOpacity
+                accessibilityRole="button"
+                disabled={isBusy}
+                onPress={handleCheckDevice}
+                style={[styles.retryButton, isBusy && styles.buttonDisabled]}
+              >
+                <Text style={styles.retryButtonText}>Try Again</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+
+          {loading && !report ? (
+            <View style={styles.loadingCard}>
+              <ActivityIndicator color={THEME.primaryLight} size="large" />
+              <Text style={styles.loadingTitle}>Collecting Device Diagnostics...</Text>
+              <Text style={styles.loadingSubtitle}>
+                Reading hardware specs, network status, battery, storage, and permissions.
+              </Text>
+            </View>
+          ) : null}
+
+          {loading && report ? (
+            <View style={[styles.banner, styles.bannerInfo]}>
+              <ActivityIndicator color={THEME.primaryLight} size="small" />
+              <Text style={[styles.bannerMessage, styles.bannerTextInfo]}>
+                Refreshing diagnostics...
+              </Text>
+            </View>
+          ) : null}
+
+          {report ? (
+            <View style={styles.reportContainer}>
+              <SummaryStrip report={report} />
+              {report.sections.map((section) => (
+                <ReportSectionCard
+                  key={section.id}
+                  section={section}
+                  metrics={report.metrics}
+                  isNarrowScreen={isNarrowScreen}
+                />
+              ))}
+            </View>
+          ) : !loading && !scanError ? (
+            <EmptyStateCard />
+          ) : null}
+        </View>
       </ScrollView>
-    </SafeAreaView>
+    </View>
+  );
+}
+
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <DiagnoScreen />
+    </SafeAreaProvider>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
+  screen: {
     flex: 1,
-    backgroundColor: '#0f172a',
+    backgroundColor: THEME.bg,
   },
-  content: {
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 28,
+  scrollContent: {
+    flexGrow: 1,
+  },
+  innerColumn: {
+    alignSelf: 'center',
+    maxWidth: 720,
+    width: '100%',
+    gap: 14,
+  },
+  header: {
+    alignItems: 'flex-start',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  headerTextGroup: {
+    flexShrink: 1,
+    minWidth: 180,
+  },
+  brandRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 10,
+  },
+  brandDot: {
+    backgroundColor: THEME.primaryLight,
+    borderRadius: 6,
+    height: 12,
+    width: 12,
   },
   title: {
+    color: THEME.text,
+    fontSize: 30,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+  },
+  subtitle: {
+    color: THEME.textMuted,
+    fontSize: 14,
+    marginTop: 4,
+  },
+  statusPill: {
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    marginTop: 4,
+  },
+  pillIdle: {
+    backgroundColor: 'rgba(148, 163, 184, 0.12)',
+    borderColor: 'rgba(148, 163, 184, 0.3)',
+  },
+  pillBusy: {
+    backgroundColor: THEME.infoBg,
+    borderColor: THEME.infoBorder,
+  },
+  pillReady: {
+    backgroundColor: THEME.successBg,
+    borderColor: THEME.successBorder,
+  },
+  pillError: {
+    backgroundColor: THEME.errorBg,
+    borderColor: THEME.errorBorder,
+  },
+  statusPillText: {
+    color: THEME.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  controlCard: {
+    backgroundColor: THEME.surface,
+    borderColor: THEME.border,
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 16,
+    gap: 12,
+  },
+  checkButton: {
+    alignItems: 'center',
+    backgroundColor: THEME.primary,
+    borderRadius: 12,
+    justifyContent: 'center',
+    minHeight: 54,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  checkButtonText: {
     color: '#ffffff',
-    fontSize: 28,
+    fontSize: 16,
     fontWeight: '700',
-    marginBottom: 18,
-    textAlign: 'center',
+    letterSpacing: 0.2,
+  },
+  buttonInlineContent: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 10,
+    justifyContent: 'center',
+  },
+  timestampRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    justifyContent: 'space-between',
+  },
+  timestampLabel: {
+    color: THEME.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  timestampValue: {
+    color: THEME.textSecondary,
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
+  },
+  controlDivider: {
+    backgroundColor: THEME.borderSubtle,
+    height: 1,
+  },
+  exportSection: {
+    gap: 8,
+  },
+  exportHeading: {
+    color: THEME.textMuted,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.9,
   },
   exportRow: {
     flexDirection: 'row',
-    gap: 12,
-    marginBottom: 16,
+    gap: 10,
+  },
+  exportRowStacked: {
+    flexDirection: 'column',
   },
   exportButton: {
     alignItems: 'center',
-    backgroundColor: '#3b82f6',
+    backgroundColor: THEME.secondaryBtn,
+    borderColor: '#3b82f6',
     borderRadius: 10,
+    borderWidth: 1,
     flex: 1,
     justifyContent: 'center',
     minHeight: 46,
-    paddingHorizontal: 8,
+    paddingHorizontal: 12,
     paddingVertical: 10,
   },
   exportButtonText: {
-    color: '#ffffff',
+    color: THEME.text,
     fontSize: 14,
     fontWeight: '600',
     textAlign: 'center',
   },
   buttonDisabled: {
-    opacity: 0.45,
+    opacity: 0.42,
   },
-  checkButton: {
+  banner: {
     alignItems: 'center',
-    backgroundColor: '#3b82f6',
-    borderRadius: 14,
-    justifyContent: 'center',
-    minHeight: 62,
-    marginBottom: 20,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 12,
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
   },
-  checkButtonText: {
-    color: '#ffffff',
-    fontSize: 18,
+  bannerSuccess: {
+    backgroundColor: THEME.successBg,
+    borderColor: THEME.successBorder,
+  },
+  bannerError: {
+    backgroundColor: THEME.errorBg,
+    borderColor: THEME.errorBorder,
+  },
+  bannerInfo: {
+    backgroundColor: THEME.infoBg,
+    borderColor: THEME.infoBorder,
+  },
+  bannerMessage: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  bannerDismiss: {
+    fontSize: 12,
     fontWeight: '700',
   },
-  report: {
+  bannerTextSuccess: {
+    color: THEME.successText,
+  },
+  bannerTextError: {
+    color: THEME.errorText,
+  },
+  bannerTextInfo: {
+    color: THEME.infoText,
+  },
+  errorCard: {
+    backgroundColor: THEME.errorBg,
+    borderColor: THEME.errorBorder,
+    borderRadius: 14,
+    borderWidth: 1,
+    gap: 8,
+    padding: 16,
+  },
+  errorCardTitle: {
+    color: THEME.errorText,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  errorCardMessage: {
+    color: '#fecaca',
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  retryButton: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#dc2626',
+    borderRadius: 8,
+    marginTop: 4,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  retryButtonText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  loadingCard: {
+    alignItems: 'center',
+    backgroundColor: THEME.surface,
+    borderColor: THEME.border,
+    borderRadius: 16,
+    borderWidth: 1,
+    gap: 10,
+    paddingHorizontal: 20,
+    paddingVertical: 32,
+  },
+  loadingTitle: {
+    color: THEME.text,
+    fontSize: 16,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  loadingSubtitle: {
+    color: THEME.textMuted,
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: 'center',
+  },
+  emptyCard: {
+    backgroundColor: THEME.surface,
+    borderColor: THEME.border,
+    borderRadius: 16,
+    borderWidth: 1,
+    gap: 12,
+    padding: 20,
+  },
+  emptyTitle: {
+    color: THEME.text,
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  emptyDescription: {
+    color: THEME.textSecondary,
+    fontSize: 13,
+    lineHeight: 20,
+  },
+  categoryTagList: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 4,
+  },
+  categoryTag: {
+    backgroundColor: THEME.surfaceAlt,
+    borderColor: THEME.border,
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  categoryTagText: {
+    color: THEME.textMuted,
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  reportContainer: {
     gap: 14,
   },
+  summaryStrip: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  summaryChip: {
+    backgroundColor: THEME.surface,
+    borderColor: THEME.border,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexGrow: 1,
+    minWidth: 96,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  summaryChipLabel: {
+    color: THEME.textMuted,
+    fontSize: 11,
+    fontWeight: '600',
+    textTransform: 'uppercase',
+  },
+  summaryChipValue: {
+    color: THEME.text,
+    fontSize: 15,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+    marginTop: 3,
+  },
   card: {
-    backgroundColor: '#1e293b',
-    borderRadius: 14,
+    backgroundColor: THEME.surface,
+    borderColor: THEME.border,
+    borderRadius: 16,
+    borderWidth: 1,
     paddingHorizontal: 16,
     paddingVertical: 14,
   },
+  cardHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
   sectionTitle: {
-    color: '#ffffff',
-    fontSize: 17,
+    color: THEME.text,
+    fontSize: 16,
     fontWeight: '700',
-    marginBottom: 8,
+    letterSpacing: 0.1,
+  },
+  countBadge: {
+    backgroundColor: THEME.surfaceAlt,
+    borderColor: THEME.border,
+    borderRadius: 999,
+    borderWidth: 1,
+    minWidth: 26,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    alignItems: 'center',
+  },
+  countBadgeText: {
+    color: THEME.textMuted,
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  progressTrack: {
+    backgroundColor: THEME.surfaceAlt,
+    borderRadius: 999,
+    height: 6,
+    marginBottom: 10,
+    overflow: 'hidden',
+    width: '100%',
+  },
+  progressFill: {
+    borderRadius: 999,
+    height: '100%',
+  },
+  rowsContainer: {
+    gap: 0,
   },
   dataRow: {
-    borderTopColor: '#334155',
+    alignItems: 'flex-start',
+    borderTopColor: THEME.borderSubtle,
     borderTopWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     gap: 12,
     justifyContent: 'space-between',
-    paddingVertical: 9,
+    paddingVertical: 10,
+  },
+  dataRowFirst: {
+    borderTopWidth: 0,
+  },
+  dataRowStacked: {
+    flexDirection: 'column',
+    gap: 4,
   },
   label: {
-    color: '#cbd5e1',
-    flex: 1,
+    color: THEME.textMuted,
+    flex: 0.9,
     fontSize: 13,
+    lineHeight: 18,
+  },
+  labelStacked: {
+    flex: 0,
   },
   value: {
-    color: '#ffffff',
-    flex: 1,
+    color: THEME.text,
+    flex: 1.1,
+    flexShrink: 1,
     fontSize: 13,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
+    lineHeight: 18,
     textAlign: 'right',
   },
-  hint: {
-    color: '#94a3b8',
-    fontSize: 14,
-    marginBottom: 20,
-    textAlign: 'center',
+  valueStacked: {
+    flex: 0,
+    textAlign: 'left',
+  },
+  valuePositive: {
+    color: THEME.successText,
+  },
+  valueWarning: {
+    color: THEME.warningText,
+  },
+  valueMuted: {
+    color: THEME.textMuted,
+    fontWeight: '400',
   },
 });
