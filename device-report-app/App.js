@@ -6,6 +6,7 @@ import {
   AppState,
   Image,
   ImageBackground,
+  Linking,
   PermissionsAndroid,
   Platform,
   Pressable,
@@ -130,6 +131,7 @@ const BLUETOOTH_PERMISSION_ACTION = {
     return {
       granted: status === PermissionsAndroid.RESULTS.GRANTED,
       status,
+      canAskAgain: status !== PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN,
     };
   },
 };
@@ -284,7 +286,14 @@ function applyLiveSamplesToReport(report, gpsSnapshot, liveEnvSamples) {
           return createReportRow(
             row.label,
             gpsSnapshot.status || REPORT_STATUSES.COLLECTION_FAILED,
-            gpsSnapshot.error
+            gpsSnapshot.error,
+            {
+              source: 'expo-location (On-demand GPS & Compass)',
+              permissionRequirement: 'ACCESS_FINE_LOCATION (User action)',
+              isLive: true,
+              timestamp: Date.now(),
+              errorDetails: gpsSnapshot.error,
+            }
           );
         }
         const coords = gpsSnapshot.location?.coords;
@@ -305,16 +314,33 @@ function applyLiveSamplesToReport(report, gpsSnapshot, liveEnvSamples) {
                 : null;
           if (deg) parts.push(deg);
         }
+        const gpsTs = gpsSnapshot.capturedAt ? Date.parse(gpsSnapshot.capturedAt) : Date.now();
         return parts.length > 0
-          ? createReportRow(row.label, REPORT_STATUSES.AVAILABLE, parts.join(' · '))
-          : createReportRow(row.label, REPORT_STATUSES.COLLECTION_FAILED, 'No coordinates returned');
+          ? createReportRow(row.label, REPORT_STATUSES.AVAILABLE, parts.join(' · '), {
+              source: 'expo-location (On-demand GPS & Compass)',
+              permissionRequirement: 'ACCESS_FINE_LOCATION (User action)',
+              isLive: true,
+              timestamp: Number.isFinite(gpsTs) ? gpsTs : Date.now(),
+            })
+          : createReportRow(row.label, REPORT_STATUSES.COLLECTION_FAILED, 'No coordinates returned', {
+              source: 'expo-location (On-demand GPS & Compass)',
+              permissionRequirement: 'ACCESS_FINE_LOCATION (User action)',
+              isLive: true,
+              timestamp: Date.now(),
+            });
       }
 
       if (row.label === 'Ambient light (live)' && hasLightSample) {
         return createReportRow(
           row.label,
           REPORT_STATUSES.AVAILABLE,
-          `${liveEnvSamples.illuminance.toFixed(1)} lx`
+          `${liveEnvSamples.illuminance.toFixed(1)} lx`,
+          {
+            source: 'expo-sensors (LightSensor)',
+            permissionRequirement: 'None',
+            isLive: true,
+            timestamp: liveEnvSamples.illuminanceAt || Date.now(),
+          }
         );
       }
 
@@ -322,7 +348,13 @@ function applyLiveSamplesToReport(report, gpsSnapshot, liveEnvSamples) {
         return createReportRow(
           row.label,
           REPORT_STATUSES.AVAILABLE,
-          `${liveEnvSamples.pressure.toFixed(1)} hPa`
+          `${liveEnvSamples.pressure.toFixed(1)} hPa`,
+          {
+            source: 'expo-sensors (Barometer)',
+            permissionRequirement: 'None',
+            isLive: true,
+            timestamp: liveEnvSamples.pressureAt || Date.now(),
+          }
         );
       }
 
@@ -815,30 +847,70 @@ function LiveSensorsCard({ isStreaming, readings, availability, onToggleStream }
   );
 }
 
-function LocationLiveFooter({ gpsSnapshot, gpsLoading, disabled, onRunGpsSnapshot }) {
+function LocationLiveFooter({
+  gpsSnapshot,
+  gpsLoading,
+  lightLoading,
+  illuminanceSample,
+  lightSupported,
+  disabled,
+  onRunGpsSnapshot,
+  onRunLightSample,
+}) {
   const gpsRows = formatGpsSnapshotRows(gpsSnapshot);
 
   return (
     <View style={styles.cardFooter}>
       <View style={styles.footerActionHeader}>
-        <Text style={styles.footerLabel}>ON-DEMAND GPS &amp; COMPASS</Text>
-        <TouchableOpacity
-          accessibilityRole="button"
-          accessibilityState={{ disabled, busy: gpsLoading }}
-          activeOpacity={0.8}
-          disabled={disabled}
-          onPress={onRunGpsSnapshot}
-          style={[styles.inlineActionBtn, disabled && styles.buttonDisabled]}
-        >
-          {gpsLoading ? (
-            <ActivityIndicator color="#ffffff" size="small" />
-          ) : (
-            <Text style={styles.inlineActionBtnText}>
-              {gpsSnapshot ? 'Refresh GPS Fix' : 'Check GPS & Heading'}
-            </Text>
-          )}
-        </TouchableOpacity>
+        <Text style={styles.footerLabel}>ON-DEMAND GPS &amp; SENSORS</Text>
+        <View style={styles.permissionChipRow}>
+          {lightSupported ? (
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityState={{ disabled, busy: lightLoading }}
+              activeOpacity={0.8}
+              disabled={disabled}
+              onPress={onRunLightSample}
+              style={[styles.inlineActionBtn, disabled && styles.buttonDisabled]}
+            >
+              {lightLoading ? (
+                <ActivityIndicator color="#ffffff" size="small" />
+              ) : (
+                <Text style={styles.inlineActionBtnText}>
+                  {typeof illuminanceSample === 'number' ? 'Resample Light' : 'Sample Light'}
+                </Text>
+              )}
+            </TouchableOpacity>
+          ) : null}
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityState={{ disabled, busy: gpsLoading }}
+            activeOpacity={0.8}
+            disabled={disabled}
+            onPress={onRunGpsSnapshot}
+            style={[styles.inlineActionBtn, disabled && styles.buttonDisabled]}
+          >
+            {gpsLoading ? (
+              <ActivityIndicator color="#ffffff" size="small" />
+            ) : (
+              <Text style={styles.inlineActionBtnText}>
+                {gpsSnapshot ? 'Refresh GPS Fix' : 'Check GPS & Heading'}
+              </Text>
+            )}
+          </TouchableOpacity>
+        </View>
       </View>
+
+      {typeof illuminanceSample === 'number' ? (
+        <View style={styles.footerResultBox}>
+          <View style={[styles.dataRow, styles.dataRowFirst]}>
+            <Text style={styles.label}>Ambient light sample</Text>
+            <Text selectable style={[styles.value, styles.valuePositive]}>
+              {illuminanceSample.toFixed(1)} lx
+            </Text>
+          </View>
+        </View>
+      ) : null}
 
       {gpsRows.length > 0 ? (
         <View style={styles.footerResultBox}>
@@ -859,16 +931,36 @@ function LocationLiveFooter({ gpsSnapshot, gpsLoading, disabled, onRunGpsSnapsho
   );
 }
 
-function PermissionsActionFooter({ actions, busyPermissionId, isBusy, onRequestPermission }) {
+function PermissionsActionFooter({
+  actions,
+  permissionStates,
+  blockedIds,
+  busyPermissionId,
+  isBusy,
+  onRequestPermission,
+  onOpenSettings,
+}) {
+  const hasBlocked = actions.some((item) => {
+    const state = permissionStates?.[item.id];
+    return Boolean(blockedIds?.[item.id] || (state && !state.granted && state.canAskAgain === false));
+  });
+
   return (
     <View style={styles.cardFooter}>
       <Text style={styles.footerLabel}>REQUEST OPTIONAL PERMISSIONS</Text>
       <Text style={styles.footerHint}>
-        Granting permissions unlocks carrier details, Wi-Fi SSID/BSSID, cell signal dBm, and Bluetooth adapter state on rescan.
+        {hasBlocked
+          ? 'Some permissions are blocked ("Don’t ask again"). Tap Open App Settings below to grant them, then return to auto-refresh.'
+          : 'Granting permissions unlocks carrier details, Wi-Fi SSID/BSSID, cell signal dBm, and Bluetooth adapter state on rescan.'}
       </Text>
       <View style={styles.permissionChipRow}>
         {actions.map((item) => {
           const isLoading = busyPermissionId === item.id;
+          const state = permissionStates?.[item.id];
+          const isGranted = Boolean(state?.granted);
+          const isBlocked = Boolean(
+            blockedIds?.[item.id] || (state && !state.granted && state.canAskAgain === false)
+          );
           return (
             <TouchableOpacity
               key={item.id}
@@ -876,17 +968,34 @@ function PermissionsActionFooter({ actions, busyPermissionId, isBusy, onRequestP
               accessibilityState={{ disabled: isBusy, busy: isLoading }}
               activeOpacity={0.8}
               disabled={isBusy}
-              onPress={() => onRequestPermission(item)}
-              style={[styles.permActionChip, isBusy && styles.buttonDisabled]}
+              onPress={() => onRequestPermission(item, isBlocked)}
+              style={[
+                styles.permActionChip,
+                isGranted && styles.permActionChipGranted,
+                isBlocked && styles.permActionChipBlocked,
+                isBusy && styles.buttonDisabled,
+              ]}
             >
               {isLoading ? (
                 <ActivityIndicator color={THEME.text} size="small" />
               ) : (
-                <Text style={styles.permActionChipText}>{item.label}</Text>
+                <Text style={styles.permActionChipText}>
+                  {item.label}
+                  {isGranted ? ' (Granted)' : isBlocked ? ' (Blocked)' : ''}
+                </Text>
               )}
             </TouchableOpacity>
           );
         })}
+        <TouchableOpacity
+          accessibilityRole="button"
+          activeOpacity={0.8}
+          disabled={isBusy}
+          onPress={onOpenSettings}
+          style={[styles.inlineActionBtn, isBusy && styles.buttonDisabled]}
+        >
+          <Text style={styles.inlineActionBtnText}>Open App Settings</Text>
+        </TouchableOpacity>
       </View>
     </View>
   );
@@ -894,8 +1003,14 @@ function PermissionsActionFooter({ actions, busyPermissionId, isBusy, onRequestP
 
 function formatRowMetadataLine(row) {
   const parts = [];
+  if (typeof row.isLive === 'boolean') {
+    parts.push(row.isLive ? 'Live' : 'Static');
+  }
   if (row.source) {
-    parts.push(`Collection source: ${row.source}`);
+    parts.push(`Source: ${row.source}`);
+  }
+  if (row.permissionRequirement && row.permissionRequirement !== 'None') {
+    parts.push(`Perm: ${row.permissionRequirement}`);
   }
   if (typeof row.apiLevel === 'number') {
     parts.push(`Android API ${row.apiLevel}`);
@@ -907,26 +1022,39 @@ function formatRowMetadataLine(row) {
         : row.androidProperty
     );
   }
+  if (row.status === REPORT_STATUSES.COLLECTION_FAILED && row.errorDetails && row.errorDetails !== row.detail) {
+    parts.push(`Error: ${row.errorDetails}`);
+  }
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 function RowValueContent({ row, stackRow }) {
   const rowStatus = row.status || REPORT_STATUSES.AVAILABLE;
   const metaLine = formatRowMetadataLine(row);
-  const hasRichMeta = Boolean(metaLine || row.statusCode);
+  const showBuildBadge = Boolean(row.androidProperty);
 
-  if (rowStatus === REPORT_STATUSES.AVAILABLE && !hasRichMeta) {
+  if (rowStatus === REPORT_STATUSES.AVAILABLE && !showBuildBadge) {
     return (
-      <Text
-        selectable
-        style={[
-          styles.value,
-          stackRow && styles.valueStacked,
-          getValueToneStyle(row.value),
-        ]}
-      >
-        {row.value}
-      </Text>
+      <View style={[styles.statusValueWrapper, stackRow && styles.statusValueWrapperStacked]}>
+        <Text
+          selectable
+          style={[
+            styles.value,
+            stackRow && styles.valueStacked,
+            getValueToneStyle(row.value),
+          ]}
+        >
+          {row.value}
+        </Text>
+        {metaLine ? (
+          <Text
+            selectable
+            style={[styles.rowMetaLine, stackRow && styles.rowStatusDetailStacked]}
+          >
+            {metaLine}
+          </Text>
+        ) : null}
+      </View>
     );
   }
 
@@ -1018,7 +1146,7 @@ function ReportSectionCard({
               const stackRow =
                 isNarrowScreen ||
                 row.status !== REPORT_STATUSES.AVAILABLE ||
-                Boolean(row.source || row.statusCode || typeof row.apiLevel === 'number') ||
+                Boolean(row.androidProperty) ||
                 row.value.length > 30 ||
                 row.label.length > 26;
 
@@ -1083,8 +1211,10 @@ function DiagnoScreen() {
   const [collapsedIds, setCollapsedIds] = useState({});
 
   const [gpsLoading, setGpsLoading] = useState(false);
+  const [lightLoading, setLightLoading] = useState(false);
   const [gpsSnapshot, setGpsSnapshot] = useState(null);
   const [busyPermissionId, setBusyPermissionId] = useState(null);
+  const [blockedPermissionIds, setBlockedPermissionIds] = useState({});
 
   const [sensorsStreaming, setSensorsStreaming] = useState(false);
   const [sensorReadings, setSensorReadings] = useState({});
@@ -1114,6 +1244,7 @@ function DiagnoScreen() {
   const sensorSubsRef = useRef([]);
   const sensorSessionIdRef = useRef(0);
   const appStateRef = useRef(AppState.currentState);
+  const pendingSettingsRefreshRef = useRef(false);
 
   const dismissLaunchSplash = useCallback(() => {
     Animated.timing(launchOpacity, {
@@ -1251,7 +1382,7 @@ function DiagnoScreen() {
     }
   };
 
-  const handleCheckDevice = async () => {
+  const handleCheckDevice = useCallback(async ({ clearSamples = true } = {}) => {
     if (operationLockRef.current) {
       return;
     }
@@ -1259,7 +1390,9 @@ function DiagnoScreen() {
     operationLockRef.current = true;
     setLoading(true);
     setScanError(null);
-    setFeedback(null);
+    if (clearSamples) {
+      setFeedback(null);
+    }
 
     try {
       const nextReport = await createDeviceReport();
@@ -1267,8 +1400,10 @@ function DiagnoScreen() {
         return;
       }
       setReport(nextReport);
-      setGpsSnapshot(null);
-      setLiveEnvSamples({});
+      if (clearSamples) {
+        setGpsSnapshot(null);
+        setLiveEnvSamples({});
+      }
     } catch (error) {
       console.error('Unable to generate the device report.', error);
       if (!isMountedRef.current) {
@@ -1283,7 +1418,7 @@ function DiagnoScreen() {
         setLoading(false);
       }
     }
-  };
+  }, []);
 
   const iconLookup = useMemo(() => {
     const map = new Map();
@@ -1409,14 +1544,19 @@ function DiagnoScreen() {
       const wasBackground =
         appStateRef.current === 'background' || appStateRef.current === 'inactive';
       appStateRef.current = nextState;
-      if (wasBackground && nextState === 'active' && activeModuleTab === 'screen_time') {
-        loadScreenTime();
+      if (wasBackground && nextState === 'active') {
+        if (activeModuleTab === 'screen_time') {
+          loadScreenTime();
+        } else if (pendingSettingsRefreshRef.current) {
+          pendingSettingsRefreshRef.current = false;
+          handleCheckDevice({ clearSamples: false });
+        }
       }
     });
     return () => {
       sub?.remove?.();
     };
-  }, [activeModuleTab, loadScreenTime]);
+  }, [activeModuleTab, loadScreenTime, handleCheckDevice]);
 
   const contextualUsage = useMemo(
     () => buildContextualUsageComparison(screenTimeReport, batteryReport?.historyStats),
@@ -1503,6 +1643,86 @@ function DiagnoScreen() {
     }
   };
 
+  const handleOpenAppSettings = useCallback(() => {
+    pendingSettingsRefreshRef.current = true;
+    Linking.openSettings().catch((err) => {
+      pendingSettingsRefreshRef.current = false;
+      setFeedback({
+        type: 'error',
+        message: `Unable to open App Settings: ${getErrorMessage(err)}`,
+      });
+    });
+  }, []);
+
+  const handleRunLightSample = useCallback(async () => {
+    if (operationLockRef.current) {
+      return;
+    }
+
+    operationLockRef.current = true;
+    setLightLoading(true);
+    setFeedback(null);
+
+    let subscription = null;
+    let timerId = null;
+
+    try {
+      const available = await LightSensor.isAvailableAsync();
+      if (!isMountedRef.current) return;
+
+      if (!available) {
+        setFeedback({
+          type: 'info',
+          message: 'Ambient Light Sensor is not supported on this hardware.',
+        });
+        return;
+      }
+
+      const reading = await new Promise((resolve, reject) => {
+        LightSensor.setUpdateInterval(100);
+        timerId = setTimeout(() => {
+          reject(new Error('Light sensor did not emit a reading within 2.5 seconds.'));
+        }, 2500);
+        subscription = LightSensor.addListener((sample) => {
+          if (typeof sample?.illuminance === 'number' && Number.isFinite(sample.illuminance)) {
+            resolve(sample);
+          }
+        });
+      });
+
+      if (!isMountedRef.current) return;
+      setLiveEnvSamples((prev) => ({
+        ...prev,
+        illuminance: reading.illuminance,
+        illuminanceAt: Date.now(),
+      }));
+      setFeedback({
+        type: 'success',
+        message: `Ambient light sampled: ${reading.illuminance.toFixed(1)} lx`,
+      });
+    } catch (error) {
+      if (isMountedRef.current) {
+        setFeedback({
+          type: 'error',
+          message: `Light sample failed: ${getErrorMessage(error)}`,
+        });
+      }
+    } finally {
+      if (timerId) {
+        clearTimeout(timerId);
+      }
+      try {
+        subscription?.remove?.();
+      } catch {
+        // Ignore cleanup error on sensor unsubscribe.
+      }
+      operationLockRef.current = false;
+      if (isMountedRef.current) {
+        setLightLoading(false);
+      }
+    }
+  }, []);
+
   const handleRunGpsSnapshot = async () => {
     if (operationLockRef.current) {
       return;
@@ -1517,12 +1737,27 @@ function DiagnoScreen() {
       if (!isMountedRef.current) return;
 
       if (!perm?.granted) {
+        const permanentlyDenied = perm?.canAskAgain === false;
+        if (permanentlyDenied) {
+          setBlockedPermissionIds((prev) => ({ ...prev, location: true }));
+          Alert.alert(
+            'Location Permission Blocked',
+            'Foreground Location was denied with "Don’t ask again". Open App Settings to allow Location access.',
+            [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Open Settings', onPress: handleOpenAppSettings },
+            ]
+          );
+        }
         setGpsSnapshot({
           status: REPORT_STATUSES.PERMISSION_REQUIRED,
-          error: 'Location permission denied — allow location in Settings to read GPS coordinates.',
+          error: permanentlyDenied
+            ? 'Location permission permanently denied — allow Location in App Settings.'
+            : 'Location permission denied — allow location in Settings to read GPS coordinates.',
         });
         return;
       }
+      setBlockedPermissionIds((prev) => ({ ...prev, location: false }));
 
       const servicesEnabled = await Location.hasServicesEnabledAsync();
       if (!isMountedRef.current) return;
@@ -1575,8 +1810,20 @@ function DiagnoScreen() {
     }
   };
 
-  const handleRequestPermission = async (item) => {
+  const handleRequestPermission = async (item, alreadyBlocked = false) => {
     if (operationLockRef.current) {
+      return;
+    }
+
+    if (alreadyBlocked) {
+      Alert.alert(
+        `${item.label} Permission Blocked`,
+        `${item.label} access was permanently denied. Enable it in Android App Settings, then return to auto-refresh Diagno.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Open App Settings', onPress: handleOpenAppSettings },
+        ]
+      );
       return;
     }
 
@@ -1587,16 +1834,37 @@ function DiagnoScreen() {
       const response = await item.request();
       if (!isMountedRef.current) return;
 
+      const blocked = !response?.granted && response?.canAskAgain === false;
+      setBlockedPermissionIds((prev) => ({
+        ...prev,
+        [item.id]: blocked,
+      }));
+
       const updatedReport = await createDeviceReport();
       if (!isMountedRef.current) return;
 
       setReport(updatedReport);
-      setFeedback({
-        type: response?.granted ? 'success' : 'info',
-        message: response?.granted
-          ? `${item.label} permission granted — report refreshed.`
-          : `${item.label} permission status: ${response?.status || 'denied'}.`,
-      });
+      if (blocked) {
+        setFeedback({
+          type: 'info',
+          message: `${item.label} is blocked ("Don’t ask again"). Use Open App Settings to enable it.`,
+        });
+        Alert.alert(
+          `${item.label} Permission Blocked`,
+          `Android blocked further prompts for ${item.label}. Open App Settings to enable it manually.`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Open App Settings', onPress: handleOpenAppSettings },
+          ]
+        );
+      } else {
+        setFeedback({
+          type: response?.granted ? 'success' : 'info',
+          message: response?.granted
+            ? `${item.label} permission granted — report refreshed.`
+            : `${item.label} permission status: ${response?.status || 'denied'}.`,
+        });
+      }
     } catch (error) {
       if (isMountedRef.current) {
         setFeedback({
@@ -1665,8 +1933,21 @@ function DiagnoScreen() {
   };
 
   const isBusy =
-    loading || exporting !== null || gpsLoading || busyPermissionId !== null || appsLoading || screenTimeLoading || batteryLoading;
+    loading ||
+    exporting !== null ||
+    gpsLoading ||
+    lightLoading ||
+    busyPermissionId !== null ||
+    appsLoading ||
+    screenTimeLoading ||
+    batteryLoading;
   const exportsDisabled = !combinedExportReport || isBusy;
+
+  const lightSensorSupported = useMemo(() => {
+    const sensorsSec = effectiveReport?.sections?.find((s) => s.id === 'sensors');
+    const lightRow = sensorsSec?.rows?.find((r) => r.label === 'Ambient Light Sensor');
+    return lightRow ? lightRow.value === 'Yes' : false;
+  }, [effectiveReport]);
 
   const headerStatus = loading
     ? { label: 'Scanning', variant: 'busy' }
@@ -1813,7 +2094,7 @@ function DiagnoScreen() {
                     accessibilityState={{ disabled: isBusy, busy: loading }}
                     activeOpacity={0.85}
                     disabled={isBusy}
-                    onPress={handleCheckDevice}
+                    onPress={() => handleCheckDevice()}
                     style={[styles.checkButton, isBusy && styles.buttonDisabled]}
                   >
                     {loading ? (
@@ -1858,7 +2139,7 @@ function DiagnoScreen() {
                     <TouchableOpacity
                       accessibilityRole="button"
                       disabled={isBusy}
-                      onPress={handleCheckDevice}
+                      onPress={() => handleCheckDevice()}
                       style={[styles.retryButton, isBusy && styles.buttonDisabled]}
                     >
                       <Text style={styles.retryButtonText}>Try Again</Text>
@@ -1932,17 +2213,24 @@ function DiagnoScreen() {
                           <LocationLiveFooter
                             gpsSnapshot={gpsSnapshot}
                             gpsLoading={gpsLoading}
+                            lightLoading={lightLoading}
+                            illuminanceSample={liveEnvSamples?.illuminance}
+                            lightSupported={lightSensorSupported}
                             disabled={isBusy}
                             onRunGpsSnapshot={handleRunGpsSnapshot}
+                            onRunLightSample={handleRunLightSample}
                           />
                         );
                       } else if (section.id === 'permissions' && activeStatus === 'all') {
                         extraFooter = (
                           <PermissionsActionFooter
                             actions={permissionActions}
+                            permissionStates={effectiveReport.permissionStates}
+                            blockedIds={blockedPermissionIds}
                             busyPermissionId={busyPermissionId}
                             isBusy={isBusy}
                             onRequestPermission={handleRequestPermission}
+                            onOpenSettings={handleOpenAppSettings}
                           />
                         );
                       }
@@ -2644,6 +2932,14 @@ const styles = StyleSheet.create({
     minWidth: 84,
     paddingHorizontal: 12,
     paddingVertical: 6,
+  },
+  permActionChipGranted: {
+    backgroundColor: THEME.successBg,
+    borderColor: THEME.successBorder,
+  },
+  permActionChipBlocked: {
+    backgroundColor: THEME.errorBg,
+    borderColor: THEME.errorBorder,
   },
   permActionChipText: {
     color: THEME.text,

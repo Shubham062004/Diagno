@@ -52,6 +52,7 @@ import {
   formatUtcOffset,
   getErrorMessage,
   normalizeReportStatus,
+  toStatusCode,
 } from './formatters';
 import { inspectGpuInfo } from './gpuInspector';
 import {
@@ -95,8 +96,8 @@ function safeSync(fn, fallback) {
   }
 }
 
-function rowAvailable(label, text) {
-  return createReportRow(label, REPORT_STATUSES.AVAILABLE, text);
+function rowAvailable(label, text, metadata = null) {
+  return createReportRow(label, REPORT_STATUSES.AVAILABLE, text, metadata);
 }
 
 function rowFromProbe(
@@ -104,16 +105,18 @@ function rowFromProbe(
   probe,
   formatter = displayValue,
   unavailableStatus = REPORT_STATUSES.OEM_RESTRICTED,
-  unavailableDetail = 'Value not reported by platform'
+  unavailableDetail = 'Value not reported by platform',
+  metadata = null
 ) {
   if (!probe?.ok) {
     return createReportRow(
       label,
       REPORT_STATUSES.COLLECTION_FAILED,
-      probe?.error || 'Collection error'
+      probe?.error || 'Collection error',
+      { ...(metadata || {}), errorDetails: probe?.error || 'Collection error' }
     );
   }
-  return rowFromValue(label, probe.value, formatter, unavailableStatus, unavailableDetail);
+  return rowFromValue(label, probe.value, formatter, unavailableStatus, unavailableDetail, metadata);
 }
 
 function rowFromValue(
@@ -121,7 +124,8 @@ function rowFromValue(
   raw,
   formatter = displayValue,
   unavailableStatus = REPORT_STATUSES.OEM_RESTRICTED,
-  unavailableDetail = 'Value not reported by platform'
+  unavailableDetail = 'Value not reported by platform',
+  metadata = null
 ) {
   const formatted = formatter(raw);
   if (
@@ -131,9 +135,29 @@ function rowFromValue(
     formatted === NOT_AVAILABLE ||
     String(formatted).startsWith(`${NOT_AVAILABLE} (`)
   ) {
-    return createReportRow(label, unavailableStatus, unavailableDetail);
+    return createReportRow(label, unavailableStatus, unavailableDetail, metadata);
   }
-  return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted);
+  return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted, metadata);
+}
+
+function pickFieldMeta(field, extraMeta = null) {
+  const meta = { ...(extraMeta || {}) };
+  if (field && typeof field === 'object' && !Array.isArray(field)) {
+    if (typeof field.statusCode === 'string') meta.statusCode = field.statusCode;
+    if (typeof field.source === 'string') meta.source = field.source;
+    if (typeof field.timestamp === 'number' || typeof field.timestamp === 'string') {
+      meta.timestamp = field.timestamp;
+    }
+    if (typeof field.permissionRequirement === 'string') {
+      meta.permissionRequirement = field.permissionRequirement;
+    }
+    if (typeof field.errorDetails === 'string') meta.errorDetails = field.errorDetails;
+    if (typeof field.isLive === 'boolean') meta.isLive = field.isLive;
+    if (typeof field.apiLevel === 'number') meta.apiLevel = field.apiLevel;
+    if (typeof field.minApiLevel === 'number') meta.minApiLevel = field.minApiLevel;
+    if (typeof field.androidProperty === 'string') meta.androidProperty = field.androidProperty;
+  }
+  return Object.keys(meta).length > 0 ? meta : null;
 }
 
 function resolveNativeField(
@@ -144,7 +168,7 @@ function resolveNativeField(
   formatter = displayValue,
   options = {}
 ) {
-  const { devBuildDetail, expoGoResolve, emptyStatus, emptyDetail } = options;
+  const { devBuildDetail, expoGoResolve, emptyStatus, emptyDetail, meta } = options;
 
   if (!nativeRes.available) {
     if (typeof expoGoResolve === 'function') {
@@ -156,16 +180,23 @@ function resolveNativeField(
     return createReportRow(
       label,
       REPORT_STATUSES.REQUIRES_DEV_BUILD,
-      devBuildDetail || 'Expo Go does not bundle this native Android API'
+      devBuildDetail || 'Expo Go does not bundle this native Android API',
+      meta || null
     );
   }
 
   if (nativeRes.error) {
-    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, nativeRes.error);
+    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, nativeRes.error, {
+      ...(meta || {}),
+      errorDetails: nativeRes.error,
+    });
   }
 
   if (sectionObj && typeof sectionObj._sectionError === 'string') {
-    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, sectionObj._sectionError);
+    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, sectionObj._sectionError, {
+      ...(meta || {}),
+      errorDetails: sectionObj._sectionError,
+    });
   }
 
   const field = sectionObj?.[fieldKey];
@@ -173,14 +204,17 @@ function resolveNativeField(
     return createReportRow(
       label,
       REPORT_STATUSES.COLLECTION_FAILED,
-      'Native inspector omitted field'
+      'Native inspector omitted field',
+      { ...(meta || {}), errorDetails: `Native inspector omitted ${fieldKey}` }
     );
   }
+
+  const resolvedMeta = pickFieldMeta(field, meta);
 
   if (typeof field === 'object' && !Array.isArray(field) && typeof field.status === 'string') {
     const status = normalizeReportStatus(field.status);
     if (status !== REPORT_STATUSES.AVAILABLE) {
-      return createReportRow(label, status, field.detail || null);
+      return createReportRow(label, status, field.detail || null, resolvedMeta);
     }
 
     const formatted = formatter(field.value);
@@ -194,10 +228,11 @@ function resolveNativeField(
       return createReportRow(
         label,
         emptyStatus || REPORT_STATUSES.OEM_RESTRICTED,
-        emptyDetail || 'Platform API returned empty data'
+        emptyDetail || 'Platform API returned empty data',
+        resolvedMeta
       );
     }
-    return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted);
+    return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted, resolvedMeta);
   }
 
   // Fallback for unwrapped native primitives
@@ -210,10 +245,11 @@ function resolveNativeField(
     return createReportRow(
       label,
       emptyStatus || REPORT_STATUSES.COLLECTION_FAILED,
-      emptyDetail || 'Native field unavailable'
+      emptyDetail || 'Native field unavailable',
+      resolvedMeta
     );
   }
-  return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted);
+  return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted, resolvedMeta);
 }
 
 function getAvailableFieldValue(sectionObj, fieldKey) {
@@ -485,6 +521,9 @@ function formatExecutionEnvironment(env, expoGo) {
   return labels[env] || displayValue(env);
 }
 
+const ABI_64_BITS = new Set(['arm64-v8a', 'x86_64', 'riscv64', 'mips64']);
+const ABI_32_BITS = new Set(['armeabi-v7a', 'armeabi', 'x86', 'mips']);
+
 async function readMediaLibraryRows(inExpoGo) {
   const result = await safeProbe('Media library (Photos & Videos)', () =>
     MediaLibrary.getPermissionsAsync(false, ['photo', 'video'])
@@ -499,13 +538,37 @@ async function readMediaLibraryRows(inExpoGo) {
     const audioPerm = await safeProbe('Media library (Audio)', () =>
       MediaLibrary.getPermissionsAsync(false, ['audio'])
     );
+
+    let audioRow;
+    if (audioPerm.ok) {
+      audioRow = rowFromProbe('Media library (Audio)', audioPerm, formatPermissionResponse);
+    } else {
+      const audioMsg = String(audioPerm.error || '').toLowerCase();
+      if (
+        inExpoGo &&
+        (audioMsg.includes('not declared in androidmanifest') ||
+          audioMsg.includes('expo go') ||
+          audioMsg.includes('permission'))
+      ) {
+        audioRow = createReportRow(
+          'Media library (Audio)',
+          REPORT_STATUSES.REQUIRES_DEV_BUILD,
+          'Expo Go host manifest omits READ_MEDIA_AUDIO permission',
+          { errorDetails: audioPerm.error }
+        );
+      } else {
+        audioRow = rowFromProbe('Media library (Audio)', audioPerm, formatPermissionResponse);
+      }
+    }
+
     return [
       createReportRow(
         'Media library (Photos & Videos)',
         REPORT_STATUSES.REQUIRES_DEV_BUILD,
-        'Expo Go on Android restricts photo/video permission inspection'
+        'Expo Go on Android restricts photo/video permission inspection',
+        { errorDetails: result.error }
       ),
-      rowFromProbe('Media library (Audio)', audioPerm, formatPermissionResponse),
+      audioRow,
     ];
   }
 
@@ -513,20 +576,45 @@ async function readMediaLibraryRows(inExpoGo) {
     createReportRow(
       'Media library',
       REPORT_STATUSES.COLLECTION_FAILED,
-      result.error || 'Permission check failed'
+      result.error || 'Permission check failed',
+      { errorDetails: result.error || 'Permission check failed' }
     ),
   ];
 }
 
-function buildBrightnessRow(label, probe) {
+function buildBrightnessRow(label, probe, options = {}) {
+  const { usingSystemBrightness = null, resolvedSystemText = null, isAdaptiveMode = false } = options;
+
   if (!probe.ok) {
-    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, probe.error);
+    const msg = String(probe.error || '').toLowerCase();
+    if (
+      isAdaptiveMode &&
+      (msg.includes('screen_auto_brightness_adj') || msg.includes('settingnotfound'))
+    ) {
+      return createReportRow(
+        label,
+        REPORT_STATUSES.OEM_RESTRICTED,
+        'Adaptive Brightness omits screen_auto_brightness_adj in Expo Go',
+        { errorDetails: probe.error }
+      );
+    }
+    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, probe.error, {
+      errorDetails: probe.error,
+    });
   }
   const level = probe.value;
   if (typeof level !== 'number' || !Number.isFinite(level)) {
     return createReportRow(label, REPORT_STATUSES.OEM_RESTRICTED, 'Brightness value unavailable');
   }
   if (level <= -0.02) {
+    if (label === 'Current brightness' && usingSystemBrightness === true) {
+      return rowAvailable(
+        label,
+        resolvedSystemText
+          ? `Following system (${resolvedSystemText})`
+          : 'Following system (No per-app window override)'
+      );
+    }
     return createReportRow(
       label,
       REPORT_STATUSES.OEM_RESTRICTED,
@@ -918,17 +1006,39 @@ export async function createDeviceReport() {
 
   // 3. CPU & Processor
   const nativeCpuMem = nativeData.cpuAndMemory || {};
+  const deviceAbis = Array.isArray(Device.supportedCpuArchitectures)
+    ? Device.supportedCpuArchitectures.filter((a) => typeof a === 'string' && a.trim() !== '')
+    : null;
+  const resolveAbiFallback = (label, bitSet, emptyLabel) => () => {
+    if (!deviceAbis || deviceAbis.length === 0) return null;
+    const filtered = deviceAbis.filter((abi) => bitSet.has(abi));
+    return rowAvailable(label, filtered.length > 0 ? filtered.join(', ') : emptyLabel, {
+      source: 'expo-device (Build.SUPPORTED_ABIS)',
+      isLive: false,
+    });
+  };
+
   const cpuSection = {
     id: 'cpu',
     title: 'CPU & Processor',
     group: 'hardware',
     rows: [
       rowFromValue('Supported CPU ABIs', Device.supportedCpuArchitectures),
-      resolveNativeField('64-bit ABIs', nativeRes, nativeIdentity, 'supported64BitAbis', (arr) =>
-        Array.isArray(arr) ? (arr.length > 0 ? arr.join(', ') : 'None (32-bit only)') : NOT_AVAILABLE
+      resolveNativeField(
+        '64-bit ABIs',
+        nativeRes,
+        nativeIdentity,
+        'supported64BitAbis',
+        (arr) => (Array.isArray(arr) ? (arr.length > 0 ? arr.join(', ') : 'None (32-bit only)') : NOT_AVAILABLE),
+        { expoGoResolve: resolveAbiFallback('64-bit ABIs', ABI_64_BITS, 'None (32-bit only)') }
       ),
-      resolveNativeField('32-bit ABIs', nativeRes, nativeIdentity, 'supported32BitAbis', (arr) =>
-        Array.isArray(arr) ? (arr.length > 0 ? arr.join(', ') : 'None (64-bit only)') : NOT_AVAILABLE
+      resolveNativeField(
+        '32-bit ABIs',
+        nativeRes,
+        nativeIdentity,
+        'supported32BitAbis',
+        (arr) => (Array.isArray(arr) ? (arr.length > 0 ? arr.join(', ') : 'None (64-bit only)') : NOT_AVAILABLE),
+        { expoGoResolve: resolveAbiFallback('32-bit ABIs', ABI_32_BITS, 'None (64-bit only)') }
       ),
       resolveNativeField('SoC manufacturer', nativeRes, nativeIdentity, 'socManufacturer'),
       resolveNativeField('SoC model', nativeRes, nativeIdentity, 'socModel'),
@@ -1065,7 +1175,42 @@ export async function createDeviceReport() {
         : createReportRow('Battery optimization active', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
       resolveNativeField('Battery present', nativeRes, nativeBattery, 'present'),
       resolveNativeField('Power source', nativeRes, nativeBattery, 'powerSource'),
-      resolveNativeField('Charging HAL active', nativeRes, nativeBattery, 'isCharging'),
+      resolveNativeField('Charging HAL active', nativeRes, nativeBattery, 'isCharging', displayValue, {
+        expoGoResolve: () => {
+          if (!batteryAvailProbe.ok) {
+            return createReportRow(
+              'Charging HAL active',
+              REPORT_STATUSES.COLLECTION_FAILED,
+              batteryAvailProbe.error,
+              { errorDetails: batteryAvailProbe.error }
+            );
+          }
+          if (batteryAvailProbe.value === false) {
+            return createReportRow(
+              'Charging HAL active',
+              REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+              'Battery API unsupported on this hardware'
+            );
+          }
+          if (!batteryStateProbe.ok) {
+            return null;
+          }
+          const st = batteryStateProbe.value;
+          if (st === Battery.BatteryState.CHARGING || st === Battery.BatteryState.FULL) {
+            return rowAvailable('Charging HAL active', 'Yes', {
+              source: 'expo-battery (BatteryState)',
+              isLive: true,
+            });
+          }
+          if (st === Battery.BatteryState.UNPLUGGED || st === Battery.BatteryState.NOT_CHARGING) {
+            return rowAvailable('Charging HAL active', 'No', {
+              source: 'expo-battery (BatteryState)',
+              isLive: true,
+            });
+          }
+          return null;
+        },
+      }),
       resolveNativeField('Estimated time to full', nativeRes, nativeBattery, 'chargeTimeRemainingMs', (v) =>
         typeof v === 'string' ? v : formatDurationMs(v)
       ),
@@ -1097,6 +1242,23 @@ export async function createDeviceReport() {
   const nativeDisplay = nativeData.display || {};
   const [orientationProbe, orientationLockProbe] = displayProbes;
   const [brightModeProbe, currBrightProbe, sysBrightProbe, usingSysBrightProbe] = brightnessProbes;
+  const isAdaptiveBrightMode =
+    brightModeProbe.ok && brightModeProbe.value === Brightness.BrightnessMode.AUTOMATIC;
+  const usingSysBrightFlag = usingSysBrightProbe.ok ? usingSysBrightProbe.value : null;
+  const systemBrightnessRow =
+    Platform.OS !== 'android'
+      ? createReportRow('System brightness', REPORT_STATUSES.UNSUPPORTED_API, 'Android only')
+      : nativeRes.available && nativeDisplay?.systemBrightness !== undefined
+        ? resolveNativeField('System brightness', nativeRes, nativeDisplay, 'systemBrightness')
+        : buildBrightnessRow('System brightness', sysBrightProbe, {
+            isAdaptiveMode: isAdaptiveBrightMode,
+          });
+  const currentBrightnessRow = buildBrightnessRow('Current brightness', currBrightProbe, {
+    usingSystemBrightness: usingSysBrightFlag,
+    resolvedSystemText:
+      systemBrightnessRow.status === REPORT_STATUSES.AVAILABLE ? systemBrightnessRow.value : null,
+    isAdaptiveMode: isAdaptiveBrightMode,
+  });
   const gpuError = gpuInfo?.error || null;
   const buildGpuRow = (label, val, format = displayValue) =>
     gpuError
@@ -1141,10 +1303,8 @@ export async function createDeviceReport() {
       Platform.OS === 'android'
         ? rowFromProbe('Brightness mode', brightModeProbe, formatBrightnessMode)
         : createReportRow('Brightness mode', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
-      buildBrightnessRow('Current brightness', currBrightProbe),
-      Platform.OS === 'android'
-        ? buildBrightnessRow('System brightness', sysBrightProbe)
-        : createReportRow('System brightness', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      currentBrightnessRow,
+      systemBrightnessRow,
       Platform.OS === 'android'
         ? rowFromProbe('Using system brightness', usingSysBrightProbe)
         : createReportRow('Using system brightness', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
@@ -1615,6 +1775,54 @@ export async function createDeviceReport() {
   // 13. Application Information
   const [lastUpdateProbe, installReferrerProbe] = appProbes;
   const nativeApp = nativeData.application || {};
+  const nativeInstallerPackage = getAvailableFieldValue(nativeApp, 'installerPackage');
+
+  const buildInstallReferrerRow = () => {
+    if (Platform.OS !== 'android') {
+      return createReportRow('Play install referrer', REPORT_STATUSES.UNSUPPORTED_API, 'Android only');
+    }
+    if (installReferrerProbe.ok) {
+      return installReferrerProbe.value
+        ? rowAvailable('Play install referrer', String(installReferrerProbe.value))
+        : rowAvailable('Play install referrer', 'None (Direct / non-Play install)');
+    }
+    if (
+      typeof nativeInstallerPackage === 'string' &&
+      !nativeInstallerPackage.includes('com.android.vending')
+    ) {
+      return rowAvailable('Play install referrer', 'Not applicable (Direct / non-Play install)', {
+        source: 'PackageManager / expo-application',
+      });
+    }
+    if (inExpoGo) {
+      return createReportRow(
+        'Play install referrer',
+        REPORT_STATUSES.REQUIRES_DEV_BUILD,
+        'Expo Go host limits app-specific Play Install Referrer queries',
+        { errorDetails: installReferrerProbe.error }
+      );
+    }
+    const errText = String(installReferrerProbe.error || '');
+    const errLower = errText.toLowerCase();
+    if (
+      errLower.includes('unavailable') ||
+      errLower.includes('not supported') ||
+      errLower.includes('feature_not_supported')
+    ) {
+      return createReportRow(
+        'Play install referrer',
+        REPORT_STATUSES.UNSUPPORTED_API,
+        'Play Store Install Referrer unavailable for this build',
+        { errorDetails: errText }
+      );
+    }
+    return createReportRow(
+      'Play install referrer',
+      REPORT_STATUSES.COLLECTION_FAILED,
+      errText || 'Play Store Install Referrer query failed',
+      { errorDetails: errText || 'Play Store Install Referrer query failed' }
+    );
+  };
 
   const appSection = {
     id: 'application',
@@ -1640,13 +1848,7 @@ export async function createDeviceReport() {
         : createReportRow('Android ID (SSAID)', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
       rowFromProbe('Installation time', installTimeProbe, formatTimestamp),
       rowFromProbe('Last update time', lastUpdateProbe, formatTimestamp),
-      Platform.OS === 'android'
-        ? installReferrerProbe.ok
-          ? installReferrerProbe.value
-            ? rowAvailable('Play install referrer', String(installReferrerProbe.value))
-            : rowAvailable('Play install referrer', 'None (Direct / non-Play install)')
-          : createReportRow('Play install referrer', REPORT_STATUSES.OEM_RESTRICTED, 'Play Store referrer unavailable')
-        : createReportRow('Play install referrer', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      buildInstallReferrerRow(),
       resolveNativeField('Target SDK version', nativeRes, nativeApp, 'targetSdkVersion'),
       resolveNativeField('Min SDK version', nativeRes, nativeApp, 'minSdkVersion'),
       resolveNativeField('Installer package', nativeRes, nativeApp, 'installerPackage'),
@@ -1886,7 +2088,7 @@ export async function createDeviceReport() {
     ],
   };
 
-  const sections = [
+  const rawSections = [
     deviceSection,
     hardwareSection,
     cpuSection,
@@ -1906,6 +2108,50 @@ export async function createDeviceReport() {
     permissionsSection,
     localeSection,
   ];
+
+  const reportTimestampMs = now.getTime();
+  const sections = finalizeReportSections(rawSections, reportTimestampMs);
+
+  const micVal = micProbe.ok ? micProbe.value : null;
+  const camVal = cameraPermProbe.ok ? cameraPermProbe.value : null;
+  const permissionStates = {
+    cellular: cellularPerm
+      ? {
+          granted: Boolean(cellularPerm.granted),
+          status: cellularPerm.status,
+          canAskAgain: cellularPerm.canAskAgain !== false,
+        }
+      : null,
+    location: locationPerm
+      ? {
+          granted: Boolean(locationPerm.granted),
+          status: locationPerm.status,
+          canAskAgain: locationPerm.canAskAgain !== false,
+        }
+      : null,
+    camera: camVal
+      ? {
+          granted: Boolean(camVal.granted),
+          status: camVal.status,
+          canAskAgain: camVal.canAskAgain !== false,
+        }
+      : null,
+    microphone: micVal
+      ? {
+          granted: Boolean(micVal.granted),
+          status: micVal.status,
+          canAskAgain: micVal.canAskAgain !== false,
+        }
+      : null,
+    bluetooth:
+      btPermProbe.ok && typeof btPermProbe.value === 'boolean'
+        ? {
+            granted: btPermProbe.value,
+            status: btPermProbe.value ? 'granted' : 'denied',
+            canAskAgain: true,
+          }
+        : null,
+  };
 
   const batteryRatio =
     typeof rawBatteryLevel === 'number' &&
@@ -1930,6 +2176,7 @@ export async function createDeviceReport() {
     generatedAt: now.toISOString(),
     runtimeMode: nativeAvailable || hwIdRes.available ? 'native' : inExpoGo ? 'expo-go' : 'standalone',
     statusCounts: countReportStatuses(sections),
+    permissionStates,
     metrics: {
       batteryRatio,
       storageUsedRatio,
@@ -1940,4 +2187,176 @@ export async function createDeviceReport() {
     },
     sections,
   };
+}
+
+const SECTION_DEFAULT_SOURCE = Object.freeze({
+  device: 'expo-device / Android Build API',
+  hardware: 'PackageManager / DiagnoInspector',
+  cpu: 'expo-device / DiagnoInspector',
+  memory: 'expo-device / ActivityManager & Debug.MemoryInfo',
+  storage: 'expo-file-system / StorageStatsManager',
+  battery: 'expo-battery / BatteryManager',
+  display: 'Dimensions / expo-brightness / DisplayManager',
+  network: 'NetInfo / expo-network / ConnectivityManager',
+  cellular: 'expo-cellular / TelephonyManager',
+  sensors: 'expo-sensors / SensorManager',
+  camera: 'PackageManager / expo-camera / CameraManager',
+  os: 'expo-device / AccessibilityInfo / Android Build',
+  application: 'expo-application / PackageManager',
+  location: 'expo-location / expo-sensors',
+  audio: 'PackageManager / AudioManager / MediaDrm',
+  security: 'expo-local-authentication / KeyguardManager',
+  permissions: 'Expo Permissions / PermissionsAndroid',
+  locale: 'expo-localization',
+});
+
+const LIVE_ROW_LABELS = new Set([
+  'Bluetooth enabled',
+  'Connected USB devices',
+  'NFC enabled',
+  'Foldable hinge state',
+  'Thermal status',
+  'Thermal headroom',
+  'Doze / device idle mode',
+  'Live available RAM',
+  'Live used RAM (derived)',
+  'Low-memory warning state',
+  'App process PSS memory',
+  'App memory breakdown',
+  'Available space',
+  'Used space',
+  'Available space (bytes)',
+  'Battery level',
+  'Charging state',
+  'Low power mode',
+  'Battery present',
+  'Power source',
+  'Charging HAL active',
+  'Estimated time to full',
+  'Battery health',
+  'Temperature',
+  'Voltage',
+  'Remaining charge counter',
+  'Instantaneous current',
+  'Average current',
+  'Energy counter',
+  'Orientation',
+  'Brightness mode',
+  'Current brightness',
+  'System brightness',
+  'Using system brightness',
+  'Connected',
+  'Internet reachable',
+  'IPv4 address',
+  'Subnet mask',
+  'Metered / expensive network',
+  'Wi-Fi adapter enabled',
+  'Airplane mode',
+  'Wi-Fi SSID',
+  'Wi-Fi BSSID',
+  'Wi-Fi signal strength (%)',
+  'Wi-Fi frequency',
+  'Wi-Fi link speed (Tx / Rx)',
+  'Wi-Fi standard',
+  'Wi-Fi RSSI',
+  'Network interface',
+  'DNS servers',
+  'IPv6 addresses',
+  'Interface MTU',
+  'Estimated link speed (Down / Up)',
+  'Data Saver state',
+  'VPN active',
+  'Cellular data state',
+  'Roaming',
+  'Serving cell type',
+  'Signal quality level (0–4)',
+  'Signal strength (dBm)',
+  'System uptime',
+  'Ringer mode',
+  'Media stream volume',
+  'Lock screen currently locked',
+  'Location services enabled',
+  'Live GPS & compass fix',
+  'Ambient light (live)',
+  'Barometric pressure (live)',
+]);
+
+const ROW_SOURCE_MAP = Object.freeze({
+  'Baseband / radio version': 'Android Build.getRadioVersion()',
+  'Hardware serial': 'Android Build.getSerial() (Privileged)',
+  'GPU vendor (OpenGL ES)': 'expo-gl (OpenGL ES)',
+  'GPU renderer': 'expo-gl (OpenGL ES)',
+  'OpenGL ES / WebGL version': 'expo-gl (OpenGL ES)',
+  'GLSL version': 'expo-gl (OpenGL ES)',
+  'Max GL texture size': 'expo-gl (OpenGL ES)',
+  'Total hardware sensors': 'DiagnoInspector (SensorManager)',
+  'Wake-up sensors': 'DiagnoInspector (SensorManager)',
+  'Full native sensor list': 'DiagnoInspector (SensorManager)',
+  'Per-lens Camera2 specs': 'DiagnoInspector (CameraManager)',
+  'Hardware Wi-Fi MAC': 'WifiInfo / NetworkInterface (Restricted)',
+  'IMEI / IMSI / ICCID': 'TelephonyManager (Privileged)',
+  'Per-core CPU clocks & /proc/cpuinfo': 'SELinux /proc & cpufreq sysfs (Restricted)',
+  'Hardware RAM type / kernel /proc/meminfo': 'SELinux /proc/meminfo (Restricted)',
+  'Play install referrer': 'expo-application / Play InstallReferrerClient',
+  'Live GPS & compass fix': 'expo-location (On-demand GPS & Compass)',
+  'Ambient light (live)': 'expo-sensors (LightSensor)',
+  'Barometric pressure (live)': 'expo-sensors (Barometer)',
+});
+
+const ROW_PERMISSION_MAP = Object.freeze({
+  'Hardware serial': 'READ_PRIVILEGED_PHONE_STATE (System only)',
+  'Bluetooth enabled': 'BLUETOOTH_CONNECT (Android 12+)',
+  'Wi-Fi SSID': 'ACCESS_FINE_LOCATION + Location toggle ON',
+  'Wi-Fi BSSID': 'ACCESS_FINE_LOCATION + Location toggle ON',
+  'Supported Wi-Fi bands & standards': 'ACCESS_WIFI_STATE',
+  'Wi-Fi standard': 'ACCESS_WIFI_STATE',
+  'Wi-Fi RSSI': 'ACCESS_WIFI_STATE',
+  'Network interface': 'ACCESS_NETWORK_STATE',
+  'DNS servers': 'ACCESS_NETWORK_STATE',
+  'IPv6 addresses': 'ACCESS_NETWORK_STATE',
+  'Interface MTU': 'ACCESS_NETWORK_STATE',
+  'Estimated link speed (Down / Up)': 'ACCESS_NETWORK_STATE',
+  'Data Saver state': 'ACCESS_NETWORK_STATE',
+  'VPN active': 'ACCESS_NETWORK_STATE',
+  'Active SIM / eSIM profiles': 'READ_PHONE_STATE',
+  'Serving cell type': 'ACCESS_FINE_LOCATION or READ_PHONE_STATE',
+  'Signal strength (dBm)': 'ACCESS_FINE_LOCATION + Location toggle ON',
+  'IMEI / IMSI / ICCID': 'READ_PRIVILEGED_PHONE_STATE (System only)',
+  'Live GPS & compass fix': 'ACCESS_FINE_LOCATION (User action)',
+  'Camera': 'CAMERA',
+  'Location (Foreground)': 'ACCESS_FINE_LOCATION',
+  'Location (Background)': 'ACCESS_BACKGROUND_LOCATION',
+  'Phone state (Cellular)': 'READ_PHONE_STATE',
+  'Microphone (Audio)': 'RECORD_AUDIO',
+  'Motion activity': 'ACTIVITY_RECOGNITION',
+  'Modify system brightness': 'WRITE_SETTINGS',
+  'Bluetooth (Nearby Devices)': 'BLUETOOTH_CONNECT',
+  'Media library (Photos & Videos)': 'READ_MEDIA_IMAGES, READ_MEDIA_VIDEO',
+  'Media library (Audio)': 'READ_MEDIA_AUDIO',
+  'Media library': 'READ_MEDIA_IMAGES, READ_MEDIA_VIDEO, READ_MEDIA_AUDIO',
+});
+
+function finalizeReportSections(sections, reportTimestampMs) {
+  return sections.map((section) => {
+    const defaultSource = SECTION_DEFAULT_SOURCE[section.id] || 'Diagno';
+    return {
+      ...section,
+      rows: section.rows.map((row) => {
+        const safeStatus = normalizeReportStatus(row.status || REPORT_STATUSES.AVAILABLE);
+        return {
+          ...row,
+          status: safeStatus,
+          statusCode: row.statusCode || toStatusCode(safeStatus),
+          timestamp: row.timestamp ?? reportTimestampMs,
+          source: row.source || ROW_SOURCE_MAP[row.label] || defaultSource,
+          permissionRequirement:
+            row.permissionRequirement || ROW_PERMISSION_MAP[row.label] || 'None',
+          isLive: typeof row.isLive === 'boolean' ? row.isLive : LIVE_ROW_LABELS.has(row.label),
+          ...(safeStatus === REPORT_STATUSES.COLLECTION_FAILED && !row.errorDetails && row.detail
+            ? { errorDetails: row.detail }
+            : {}),
+        };
+      }),
+    };
+  });
 }

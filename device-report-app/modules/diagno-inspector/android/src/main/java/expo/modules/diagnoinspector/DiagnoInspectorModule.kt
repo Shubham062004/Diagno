@@ -36,6 +36,7 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.StatFs
 import android.os.storage.StorageManager
+import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
 import android.telephony.CellInfoCdma
@@ -75,11 +76,65 @@ class DiagnoInspectorModule : Module() {
     private const val STATUS_COLLECTION_FAILED = "Collection Failed"
 
     private const val CODE_AVAILABLE = "available"
+    private const val CODE_PERMISSION_REQUIRED = "permission_required"
+    private const val CODE_RESTRICTED_BY_ANDROID = "restricted_by_android"
+    private const val CODE_UNSUPPORTED_HARDWARE = "unsupported_hardware"
+    private const val CODE_UNSUPPORTED_API = "unsupported_api"
+    private const val CODE_OEM_RESTRICTED = "oem_restricted"
+    private const val CODE_COLLECTION_FAILED = "collection_failed"
+    private const val CODE_NOT_TESTED = "not_tested"
     private const val CODE_UNAVAILABLE = "unavailable"
     private const val CODE_UNKNOWN_VALUE = "unknown_value"
-    private const val CODE_UNSUPPORTED_API = "unsupported_api"
-    private const val CODE_COLLECTION_FAILED = "collection_failed"
     private const val SOURCE_ANDROID_BUILD_API = "Android Build API"
+
+    private val LIVE_NATIVE_KEYS = setOf(
+      "thermalStatus", "thermalHeadroom", "deviceIdleMode",
+      "availMemBytes", "usedMemBytes", "lowMemory", "processPssKb", "processMemoryBreakdown",
+      "systemFreeBytes", "volumes",
+      "present", "powerSource", "isCharging", "chargeTimeRemainingMs", "health",
+      "temperatureC", "voltageMv", "chargeCounterMicroAh", "currentNowMicroA",
+      "currentAverageMicroA", "energyCounterNwh", "systemBrightness",
+      "wifiStandard", "wifiRssiDbm", "interfaceName", "dnsServers", "ipv6Addresses",
+      "mtu", "downstreamKbps", "upstreamKbps", "isMetered", "restrictBackgroundStatus", "isVpn",
+      "dataState", "isNetworkRoaming", "servingCellType", "signalLevel", "signalDbm",
+      "ringerMode", "mediaVolumePercent", "isKeyguardLocked",
+      "usbDevices", "nfcEnabled", "bluetoothEnabled"
+    )
+
+    private val PERMISSION_NATIVE_KEYS = mapOf(
+      "wifiCapabilities" to "ACCESS_WIFI_STATE",
+      "wifiStandard" to "ACCESS_WIFI_STATE",
+      "wifiRssiDbm" to "ACCESS_WIFI_STATE",
+      "interfaceName" to "ACCESS_NETWORK_STATE",
+      "dnsServers" to "ACCESS_NETWORK_STATE",
+      "ipv6Addresses" to "ACCESS_NETWORK_STATE",
+      "mtu" to "ACCESS_NETWORK_STATE",
+      "downstreamKbps" to "ACCESS_NETWORK_STATE",
+      "upstreamKbps" to "ACCESS_NETWORK_STATE",
+      "isMetered" to "ACCESS_NETWORK_STATE",
+      "restrictBackgroundStatus" to "ACCESS_NETWORK_STATE",
+      "isVpn" to "ACCESS_NETWORK_STATE",
+      "subscriptions" to "READ_PHONE_STATE",
+      "servingCellType" to "ACCESS_FINE_LOCATION or READ_PHONE_STATE",
+      "signalDbm" to "ACCESS_FINE_LOCATION + Location ON",
+      "bluetoothEnabled" to "BLUETOOTH_CONNECT (Android 12+)"
+    )
+
+    private val SECTION_NATIVE_SOURCES = mapOf(
+      "identityAndOs" to "Android Build / Os.uname API",
+      "cpuAndMemory" to "Android ActivityManager / PowerManager / Debug API",
+      "storage" to "Android StorageManager / StorageStatsManager / StatFs",
+      "battery" to "Android BatteryManager API",
+      "display" to "Android DisplayManager / DisplayMetrics / Settings",
+      "network" to "Android ConnectivityManager / WifiManager",
+      "cellular" to "Android TelephonyManager / SubscriptionManager",
+      "sensors" to "Android SensorManager API",
+      "cameras" to "Android Camera2 CameraManager API",
+      "multimedia" to "Android AudioManager / MediaCodecList / MediaDrm",
+      "security" to "Android KeyguardManager / DevicePolicyManager",
+      "application" to "Android PackageManager API",
+      "hardware" to "Android UsbManager / NfcAdapter / BluetoothManager"
+    )
   }
 
   override fun definition() = ModuleDefinition {
@@ -111,28 +166,117 @@ class DiagnoInspectorModule : Module() {
 
     AsyncFunction("collectAllDiagnosticsAsync") Coroutine { ->
       mapOf(
-        "identityAndOs" to safeSection { collectIdentityAndOs() },
-        "cpuAndMemory" to safeSection { collectCpuAndMemory() },
-        "storage" to safeSection { collectStorage() },
-        "battery" to safeSection { collectBattery() },
-        "display" to safeSection { collectDisplay() },
-        "network" to safeSection { collectNetwork() },
-        "cellular" to safeSection { collectCellular() },
-        "sensors" to safeSection { collectSensors() },
-        "cameras" to safeSection { collectCameras() },
-        "multimedia" to safeSection { collectMultimedia() },
-        "security" to safeSection { collectSecurity() },
-        "application" to safeSection { collectApplication() },
-        "hardware" to safeSection { collectHardwarePeripherals() }
+        "identityAndOs" to enrichSection("identityAndOs", safeSection { collectIdentityAndOs() }),
+        "cpuAndMemory" to enrichSection("cpuAndMemory", safeSection { collectCpuAndMemory() }),
+        "storage" to enrichSection("storage", safeSection { collectStorage() }),
+        "battery" to enrichSection("battery", safeSection { collectBattery() }),
+        "display" to enrichSection("display", safeSection { collectDisplay() }),
+        "network" to enrichSection("network", safeSection { collectNetwork() }),
+        "cellular" to enrichSection("cellular", safeSection { collectCellular() }),
+        "sensors" to enrichSection("sensors", safeSection { collectSensors() }),
+        "cameras" to enrichSection("cameras", safeSection { collectCameras() }),
+        "multimedia" to enrichSection("multimedia", safeSection { collectMultimedia() }),
+        "security" to enrichSection("security", safeSection { collectSecurity() }),
+        "application" to enrichSection("application", safeSection { collectApplication() }),
+        "hardware" to enrichSection("hardware", safeSection { collectHardwarePeripherals() })
       )
     }
   }
 
-  private fun fieldAvailable(value: Any?): Map<String, Any?> =
-    mapOf("status" to STATUS_AVAILABLE, "value" to value)
+  private fun statusCodeFor(status: String): String = when (status) {
+    STATUS_AVAILABLE -> CODE_AVAILABLE
+    STATUS_PERMISSION_REQUIRED -> CODE_PERMISSION_REQUIRED
+    STATUS_RESTRICTED_BY_ANDROID -> CODE_RESTRICTED_BY_ANDROID
+    STATUS_UNSUPPORTED_HARDWARE -> CODE_UNSUPPORTED_HARDWARE
+    STATUS_UNSUPPORTED_API -> CODE_UNSUPPORTED_API
+    STATUS_OEM_RESTRICTED -> CODE_OEM_RESTRICTED
+    STATUS_COLLECTION_FAILED -> CODE_COLLECTION_FAILED
+    else -> CODE_NOT_TESTED
+  }
 
-  private fun fieldStatus(status: String, detail: String? = null): Map<String, Any?> =
-    mapOf("status" to status, "detail" to detail)
+  private fun enrichSection(sectionKey: String, sectionMap: Map<String, Any?>): Map<String, Any?> {
+    if (sectionMap.containsKey("_sectionError")) {
+      return sectionMap
+    }
+    val defaultSource = SECTION_NATIVE_SOURCES[sectionKey] ?: "DiagnoInspector Android Native"
+    val ts = System.currentTimeMillis().toDouble()
+    val enriched = LinkedHashMap<String, Any?>(sectionMap.size)
+    for ((key, raw) in sectionMap) {
+      @Suppress("UNCHECKED_CAST")
+      val fieldMap = raw as? Map<String, Any?>
+      if (fieldMap == null) {
+        enriched[key] = raw
+        continue
+      }
+      val mutable = LinkedHashMap(fieldMap)
+      val statusStr = mutable["status"] as? String
+      if (!mutable.containsKey("statusCode") && statusStr != null) {
+        mutable["statusCode"] = statusCodeFor(statusStr)
+      }
+      if (!mutable.containsKey("timestamp")) {
+        mutable["timestamp"] = ts
+      }
+      if (!mutable.containsKey("source")) {
+        mutable["source"] = defaultSource
+      }
+      if (!mutable.containsKey("permissionRequirement")) {
+        mutable["permissionRequirement"] = PERMISSION_NATIVE_KEYS[key] ?: "None"
+      }
+      if (!mutable.containsKey("isLive")) {
+        mutable["isLive"] = LIVE_NATIVE_KEYS.contains(key)
+      }
+      if (statusStr == STATUS_COLLECTION_FAILED && !mutable.containsKey("errorDetails")) {
+        (mutable["detail"] as? String)?.takeIf { it.isNotBlank() }?.let {
+          mutable["errorDetails"] = it
+        }
+      }
+      enriched[key] = mutable
+    }
+    return enriched
+  }
+
+  private fun fieldAvailable(
+    value: Any?,
+    source: String? = null,
+    isLive: Boolean? = null,
+    permissionRequirement: String? = null
+  ): Map<String, Any?> {
+    val out = mutableMapOf<String, Any?>(
+      "status" to STATUS_AVAILABLE,
+      "statusCode" to CODE_AVAILABLE,
+      "value" to value,
+      "timestamp" to System.currentTimeMillis().toDouble()
+    )
+    if (!source.isNullOrBlank()) out["source"] = source
+    if (isLive != null) out["isLive"] = isLive
+    if (!permissionRequirement.isNullOrBlank()) out["permissionRequirement"] = permissionRequirement
+    return out
+  }
+
+  private fun fieldStatus(
+    status: String,
+    detail: String? = null,
+    source: String? = null,
+    permissionRequirement: String? = null,
+    errorDetails: String? = null,
+    isLive: Boolean? = null
+  ): Map<String, Any?> {
+    val out = mutableMapOf<String, Any?>(
+      "status" to status,
+      "statusCode" to statusCodeFor(status),
+      "detail" to detail,
+      "timestamp" to System.currentTimeMillis().toDouble()
+    )
+    if (!source.isNullOrBlank()) out["source"] = source
+    if (!permissionRequirement.isNullOrBlank()) out["permissionRequirement"] = permissionRequirement
+    if (!errorDetails.isNullOrBlank()) {
+      out["errorDetails"] = errorDetails
+    } else if (status == STATUS_COLLECTION_FAILED && !detail.isNullOrBlank()) {
+      out["errorDetails"] = detail
+    }
+    if (isLive != null) out["isLive"] = isLive
+    return out
+  }
 
   private inline fun <T> safeRaw(block: () -> T): T? {
     return try {
@@ -189,6 +333,7 @@ class DiagnoInspectorModule : Module() {
     reader: () -> String?
   ): Map<String, Any?> {
     val sdkInt = Build.VERSION.SDK_INT
+    val ts = System.currentTimeMillis().toDouble()
     if (sdkInt < minApiLevel) {
       return mapOf(
         "status" to STATUS_UNSUPPORTED_API,
@@ -198,7 +343,10 @@ class DiagnoInspectorModule : Module() {
         "source" to SOURCE_ANDROID_BUILD_API,
         "apiLevel" to sdkInt,
         "minApiLevel" to minApiLevel,
-        "property" to propertyName
+        "property" to propertyName,
+        "timestamp" to ts,
+        "permissionRequirement" to "None",
+        "isLive" to false
       )
     }
 
@@ -213,7 +361,10 @@ class DiagnoInspectorModule : Module() {
           "source" to SOURCE_ANDROID_BUILD_API,
           "apiLevel" to sdkInt,
           "minApiLevel" to minApiLevel,
-          "property" to propertyName
+          "property" to propertyName,
+          "timestamp" to ts,
+          "permissionRequirement" to "None",
+          "isLive" to false
         )
         trimmed.equals(Build.UNKNOWN, ignoreCase = true) ||
           trimmed.equals("unknown", ignoreCase = true) -> mapOf(
@@ -224,7 +375,10 @@ class DiagnoInspectorModule : Module() {
           "source" to SOURCE_ANDROID_BUILD_API,
           "apiLevel" to sdkInt,
           "minApiLevel" to minApiLevel,
-          "property" to propertyName
+          "property" to propertyName,
+          "timestamp" to ts,
+          "permissionRequirement" to "None",
+          "isLive" to false
         )
         else -> mapOf(
           "status" to STATUS_AVAILABLE,
@@ -234,19 +388,27 @@ class DiagnoInspectorModule : Module() {
           "source" to SOURCE_ANDROID_BUILD_API,
           "apiLevel" to sdkInt,
           "minApiLevel" to minApiLevel,
-          "property" to propertyName
+          "property" to propertyName,
+          "timestamp" to ts,
+          "permissionRequirement" to "None",
+          "isLive" to false
         )
       }
     } catch (t: Throwable) {
+      val errMsg = t.message ?: t.javaClass.simpleName
       mapOf(
         "status" to STATUS_COLLECTION_FAILED,
         "statusCode" to CODE_COLLECTION_FAILED,
         "value" to null,
-        "detail" to (t.message ?: t.javaClass.simpleName),
+        "detail" to errMsg,
+        "errorDetails" to errMsg,
         "source" to SOURCE_ANDROID_BUILD_API,
         "apiLevel" to sdkInt,
         "minApiLevel" to minApiLevel,
-        "property" to propertyName
+        "property" to propertyName,
+        "timestamp" to ts,
+        "permissionRequirement" to "None",
+        "isLive" to false
       )
     }
   }
@@ -426,7 +588,7 @@ class DiagnoInspectorModule : Module() {
     var isLowRamField: Map<String, Any?> = fieldStatus(STATUS_COLLECTION_FAILED, "ActivityManager unavailable")
 
     if (activityManager != null) {
-      safeField {
+      try {
         val memInfo = ActivityManager.MemoryInfo()
         activityManager.getMemoryInfo(memInfo)
         totalMemField = if (memInfo.totalMem > 0L) fieldAvailable(memInfo.totalMem.toDouble())
@@ -442,7 +604,15 @@ class DiagnoInspectorModule : Module() {
         lowThresholdField = if (memInfo.threshold >= 0L) fieldAvailable(memInfo.threshold.toDouble())
         else fieldStatus(STATUS_COLLECTION_FAILED, "Invalid threshold reported")
         isLowRamField = fieldAvailable(activityManager.isLowRamDevice)
-        fieldAvailable(true)
+      } catch (t: Throwable) {
+        val errMsg = t.message ?: t.javaClass.simpleName
+        val errField = fieldStatus(STATUS_COLLECTION_FAILED, errMsg, errorDetails = errMsg)
+        totalMemField = errField
+        availMemField = errField
+        usedMemField = errField
+        lowMemoryField = errField
+        lowThresholdField = errField
+        isLowRamField = errField
       }
     }
 
@@ -874,6 +1044,34 @@ class DiagnoInspectorModule : Module() {
     val ydpiField = if (metrics.ydpi > 0f) fieldAvailable(metrics.ydpi.toDouble())
     else fieldStatus(STATUS_OEM_RESTRICTED, "ydpi unavailable")
 
+    val systemBrightnessField = safeField {
+      val cr = context.contentResolver
+      val mode = safeRaw { Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE) }
+      val raw = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS)
+      val modeTag = when (mode) {
+        Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC -> "Adaptive"
+        Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL -> "Manual"
+        else -> null
+      }
+      when {
+        raw < 0 -> fieldStatus(
+          STATUS_OEM_RESTRICTED,
+          "SCREEN_BRIGHTNESS returned negative value ($raw)",
+          source = "Android Settings.System",
+          isLive = true
+        )
+        raw <= 255 -> {
+          val pct = ((raw / 255.0) * 100.0).roundToInt()
+          val modeSuffix = if (modeTag != null) ", $modeTag" else ""
+          fieldAvailable("$pct% (Raw $raw/255$modeSuffix)", source = "Android Settings.System", isLive = true)
+        }
+        else -> {
+          val modeSuffix = if (modeTag != null) " ($modeTag)" else ""
+          fieldAvailable("OEM scale raw $raw$modeSuffix", source = "Android Settings.System", isLive = true)
+        }
+      }
+    }
+
     return mapOf(
       "refreshRateHz" to refreshRateField,
       "supportedModes" to supportedModesField,
@@ -883,7 +1081,8 @@ class DiagnoInspectorModule : Module() {
       "densityDpi" to densityField,
       "xdpi" to xdpiField,
       "ydpi" to ydpiField,
-      "estimatedDiagonalInches" to diagonalField
+      "estimatedDiagonalInches" to diagonalField,
+      "systemBrightness" to systemBrightnessField
     )
   }
 

@@ -67,8 +67,14 @@ function getHtmlStatusClass(status) {
 
 function formatHtmlMetaLine(row) {
   const parts = [];
+  if (typeof row?.isLive === 'boolean') {
+    parts.push(row.isLive ? 'Live' : 'Static');
+  }
   if (row?.source) {
     parts.push(`Collection source: ${row.source}`);
+  }
+  if (row?.permissionRequirement && row.permissionRequirement !== 'None') {
+    parts.push(`Permission: ${row.permissionRequirement}`);
   }
   if (typeof row?.apiLevel === 'number') {
     parts.push(`Android API level: ${row.apiLevel}`);
@@ -80,16 +86,30 @@ function formatHtmlMetaLine(row) {
         : row.androidProperty
     );
   }
+  if (row?.timestamp) {
+    const formattedTs = formatTimestamp(row.timestamp);
+    if (formattedTs && formattedTs !== 'Not Available') {
+      parts.push(`Collected: ${formattedTs}`);
+    }
+  }
   return parts.length > 0 ? parts.join(' · ') : '';
 }
 
 function renderHtmlValueCell(row) {
   const status = normalizeReportStatus(row?.status || REPORT_STATUSES.AVAILABLE);
   const metaLine = formatHtmlMetaLine(row);
-  const hasRichMeta = Boolean(metaLine || row?.statusCode);
+  const showAvailableBadge = Boolean(row?.androidProperty);
+  const showMetaOnAvailable = Boolean(metaLine && (row?.androidProperty || row?.source));
 
-  if (status === REPORT_STATUSES.AVAILABLE && !hasRichMeta) {
+  if (status === REPORT_STATUSES.AVAILABLE && !showAvailableBadge && !showMetaOnAvailable) {
     return escapeHtml(row.value);
+  }
+
+  if (status === REPORT_STATUSES.AVAILABLE && !showAvailableBadge) {
+    const metaMarkup = metaLine
+      ? `<div class="status-meta">${escapeHtml(metaLine)}</div>`
+      : '';
+    return `<div class="value-primary">${escapeHtml(row.value)}</div>${metaMarkup}`;
   }
 
   const badgeLabel = row?.statusCode ? `${status} (${row.statusCode})` : status;
@@ -102,10 +122,14 @@ function renderHtmlValueCell(row) {
     status !== REPORT_STATUSES.AVAILABLE && row?.detail
       ? `<div class="status-detail">${escapeHtml(row.detail)}</div>`
       : '';
+  const errorMarkup =
+    row?.errorDetails && row.errorDetails !== row?.detail
+      ? `<div class="status-detail">Error: ${escapeHtml(row.errorDetails)}</div>`
+      : '';
   const metaMarkup = metaLine
     ? `<div class="status-meta">${escapeHtml(metaLine)}</div>`
     : '';
-  return `${valueMarkup}${badge}${detailMarkup}${metaMarkup}`;
+  return `${valueMarkup}${badge}${detailMarkup}${errorMarkup}${metaMarkup}`;
 }
 
 function renderMetricSummaryRow(label, metric, customFormatter = null) {
@@ -661,7 +685,11 @@ export async function exportReportAsJson(report) {
           detail,
           value,
           statusCode,
+          timestamp,
           source,
+          permissionRequirement,
+          errorDetails,
+          isLive,
           apiLevel,
           minApiLevel,
           androidProperty,
@@ -669,9 +697,13 @@ export async function exportReportAsJson(report) {
           label,
           status: normalizeReportStatus(status || REPORT_STATUSES.AVAILABLE),
           ...(statusCode ? { statusCode } : {}),
+          ...(timestamp !== undefined && timestamp !== null ? { timestamp } : {}),
           ...(detail ? { detail } : {}),
+          ...(errorDetails ? { errorDetails } : {}),
           value,
           ...(source ? { source } : {}),
+          ...(permissionRequirement ? { permissionRequirement } : {}),
+          ...(typeof isLive === 'boolean' ? { isLive } : {}),
           ...(typeof apiLevel === 'number' ? { apiLevel } : {}),
           ...(typeof minApiLevel === 'number' ? { minApiLevel } : {}),
           ...(androidProperty ? { androidProperty } : {}),
