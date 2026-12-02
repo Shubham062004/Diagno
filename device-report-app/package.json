@@ -12,6 +12,7 @@
     "expo-camera": "~58.0.14",
     "expo-cellular": "~58.0.4",
     "expo-constants": "~58.0.16",
+    "expo-dev-client": "~58.0.22",
     "expo-device": "~58.0.5",
     "expo-file-system": "~58.0.15",
     "expo-gl": "~58.0.4",
@@ -25,6 +26,7 @@
     "expo-screen-orientation": "~58.0.4",
     "expo-sensors": "~58.0.5",
     "expo-sharing": "~58.0.24",
+    "expo-splash-screen": "~58.0.15",
     "expo-status-bar": "~58.0.5",
     "expo-system-ui": "~58.0.7",
     "react": "19.3.0",
@@ -33,8 +35,8 @@
   },
   "scripts": {
     "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
     "web": "expo start --web",
     "lint": "expo lint"
   },

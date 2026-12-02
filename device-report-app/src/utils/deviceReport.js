@@ -3,6 +3,7 @@ import {
   Appearance,
   Dimensions,
   I18nManager,
+  PermissionsAndroid,
   PixelRatio,
   Platform,
 } from 'react-native';
@@ -35,8 +36,10 @@ import {
 } from 'expo-sensors';
 import {
   NOT_AVAILABLE,
+  REPORT_STATUSES,
+  countReportStatuses,
+  createReportRow,
   displayValue,
-  formatBatteryLevel,
   formatBrightness,
   formatDataSize,
   formatDbm,
@@ -48,13 +51,15 @@ import {
   formatTimestamp,
   formatUtcOffset,
   getErrorMessage,
-  notAvailable,
+  normalizeReportStatus,
 } from './formatters';
 import { inspectGpuInfo } from './gpuInspector';
-import { collectNativeDiagnostics } from './nativeInspector';
-
-const DEV_BUILD_REQUIRED = 'Requires Development Build';
-const ANDROID_RESTRICTED_10 = 'Restricted on Android 10+';
+import {
+  ANDROID_BUILD_SOURCE,
+  HARDWARE_IDENTIFIER_SPECS,
+  collectHardwareIdentifiers,
+  collectNativeDiagnostics,
+} from './nativeInspector';
 
 try {
   NetInfo.configure({ shouldFetchWiFiSSID: true });
@@ -72,50 +77,306 @@ function cacheAsync(read) {
   };
 }
 
-async function safeRead(label, read, format = displayValue, fallback = NOT_AVAILABLE) {
+async function safeProbe(label, read) {
   try {
-    const rawValue = await read();
-    return format(rawValue);
+    const value = await read();
+    return { ok: true, value };
   } catch (error) {
     console.warn(`Unable to read ${label} for the device report.`, error);
-    return typeof fallback === 'function' ? fallback(error) : fallback;
+    return { ok: false, error: getErrorMessage(error), value: null };
   }
 }
 
-async function safeRaw(label, read, fallback = null) {
+function safeSync(fn, fallback) {
   try {
-    return await read();
-  } catch (error) {
-    console.warn(`Unable to read ${label} for the device report.`, error);
+    return fn();
+  } catch {
     return fallback;
   }
 }
 
-function makeRow(label, value) {
-  return { label, value };
+function rowAvailable(label, text) {
+  return createReportRow(label, REPORT_STATUSES.AVAILABLE, text);
 }
 
-function devBuildOrValue(nativeAvailable, value, formatter = displayValue, unavailableReason = DEV_BUILD_REQUIRED) {
-  if (!nativeAvailable) {
-    return notAvailable(unavailableReason);
-  }
-  return formatter(value);
-}
-
-async function readSection(id, title, group, fields) {
-  const values = await Promise.all(
-    fields.map(([label, read, format, fallback]) => safeRead(label, read, format, fallback))
-  );
-
-  return {
-    id,
-    title,
-    group,
-    rows: fields.map(([label], index) => ({
+function rowFromProbe(
+  label,
+  probe,
+  formatter = displayValue,
+  unavailableStatus = REPORT_STATUSES.OEM_RESTRICTED,
+  unavailableDetail = 'Value not reported by platform'
+) {
+  if (!probe?.ok) {
+    return createReportRow(
       label,
-      value: values[index],
-    })),
-  };
+      REPORT_STATUSES.COLLECTION_FAILED,
+      probe?.error || 'Collection error'
+    );
+  }
+  return rowFromValue(label, probe.value, formatter, unavailableStatus, unavailableDetail);
+}
+
+function rowFromValue(
+  label,
+  raw,
+  formatter = displayValue,
+  unavailableStatus = REPORT_STATUSES.OEM_RESTRICTED,
+  unavailableDetail = 'Value not reported by platform'
+) {
+  const formatted = formatter(raw);
+  if (
+    formatted === null ||
+    formatted === undefined ||
+    formatted === '' ||
+    formatted === NOT_AVAILABLE ||
+    String(formatted).startsWith(`${NOT_AVAILABLE} (`)
+  ) {
+    return createReportRow(label, unavailableStatus, unavailableDetail);
+  }
+  return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted);
+}
+
+function resolveNativeField(
+  label,
+  nativeRes,
+  sectionObj,
+  fieldKey,
+  formatter = displayValue,
+  options = {}
+) {
+  const { devBuildDetail, expoGoResolve, emptyStatus, emptyDetail } = options;
+
+  if (!nativeRes.available) {
+    if (typeof expoGoResolve === 'function') {
+      const fallbackRow = expoGoResolve();
+      if (fallbackRow) {
+        return fallbackRow;
+      }
+    }
+    return createReportRow(
+      label,
+      REPORT_STATUSES.REQUIRES_DEV_BUILD,
+      devBuildDetail || 'Expo Go does not bundle this native Android API'
+    );
+  }
+
+  if (nativeRes.error) {
+    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, nativeRes.error);
+  }
+
+  if (sectionObj && typeof sectionObj._sectionError === 'string') {
+    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, sectionObj._sectionError);
+  }
+
+  const field = sectionObj?.[fieldKey];
+  if (field === undefined || field === null) {
+    return createReportRow(
+      label,
+      REPORT_STATUSES.COLLECTION_FAILED,
+      'Native inspector omitted field'
+    );
+  }
+
+  if (typeof field === 'object' && !Array.isArray(field) && typeof field.status === 'string') {
+    const status = normalizeReportStatus(field.status);
+    if (status !== REPORT_STATUSES.AVAILABLE) {
+      return createReportRow(label, status, field.detail || null);
+    }
+
+    const formatted = formatter(field.value);
+    if (
+      formatted === null ||
+      formatted === undefined ||
+      formatted === '' ||
+      formatted === NOT_AVAILABLE ||
+      String(formatted).startsWith(`${NOT_AVAILABLE} (`)
+    ) {
+      return createReportRow(
+        label,
+        emptyStatus || REPORT_STATUSES.OEM_RESTRICTED,
+        emptyDetail || 'Platform API returned empty data'
+      );
+    }
+    return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted);
+  }
+
+  // Fallback for unwrapped native primitives
+  const formatted = formatter(field);
+  if (
+    !formatted ||
+    formatted === NOT_AVAILABLE ||
+    String(formatted).startsWith(`${NOT_AVAILABLE} (`)
+  ) {
+    return createReportRow(
+      label,
+      emptyStatus || REPORT_STATUSES.COLLECTION_FAILED,
+      emptyDetail || 'Native field unavailable'
+    );
+  }
+  return createReportRow(label, REPORT_STATUSES.AVAILABLE, formatted);
+}
+
+function getAvailableFieldValue(sectionObj, fieldKey) {
+  const field = sectionObj?.[fieldKey];
+  if (field && typeof field === 'object' && !Array.isArray(field) && 'status' in field) {
+    return field.status === REPORT_STATUSES.AVAILABLE ? field.value : null;
+  }
+  return field ?? null;
+}
+
+/**
+ * Validates and formats one of the 5 Android Build hardware identifier rows
+ * with explicit status codes, collection source, and API level metadata.
+ */
+function resolveHardwareIdentifierRow({
+  spec,
+  hwIdRes,
+  nativeRes,
+  nativeIdentity,
+  deviceApiLevel,
+}) {
+  const effectiveApiLevel =
+    typeof hwIdRes?.apiLevel === 'number' && Number.isFinite(hwIdRes.apiLevel)
+      ? hwIdRes.apiLevel
+      : deviceApiLevel;
+
+  const buildMeta = (statusCode, fieldObj = null) => ({
+    statusCode,
+    source:
+      fieldObj && typeof fieldObj === 'object' && typeof fieldObj.source === 'string'
+        ? fieldObj.source
+        : hwIdRes?.source || ANDROID_BUILD_SOURCE,
+    apiLevel:
+      fieldObj && typeof fieldObj === 'object' && typeof fieldObj.apiLevel === 'number'
+        ? fieldObj.apiLevel
+        : effectiveApiLevel,
+    minApiLevel: spec.minApiLevel,
+    androidProperty:
+      fieldObj && typeof fieldObj === 'object' && typeof fieldObj.property === 'string'
+        ? fieldObj.property
+        : spec.property,
+  });
+
+  if (Platform.OS !== 'android') {
+    return createReportRow(
+      spec.label,
+      REPORT_STATUSES.UNSUPPORTED_API,
+      `${spec.property} is Android-only`,
+      buildMeta('unsupported_api')
+    );
+  }
+
+  let field = null;
+  if (hwIdRes?.available) {
+    if (hwIdRes.error) {
+      return createReportRow(
+        spec.label,
+        REPORT_STATUSES.COLLECTION_FAILED,
+        hwIdRes.error,
+        buildMeta('collection_failed')
+      );
+    }
+    field = hwIdRes.data?.[spec.key] ?? null;
+  } else if (nativeRes?.available) {
+    if (nativeRes.error) {
+      return createReportRow(
+        spec.label,
+        REPORT_STATUSES.COLLECTION_FAILED,
+        nativeRes.error,
+        buildMeta('collection_failed')
+      );
+    }
+    field = nativeIdentity?.[spec.key] ?? null;
+  } else {
+    const fallbackField = hwIdRes?.data?.[spec.key] ?? null;
+    return createReportRow(
+      spec.label,
+      REPORT_STATUSES.REQUIRES_DEV_BUILD,
+      fallbackField?.detail || 'Expo Go does not bundle DiagnoInspector native Android Build API',
+      buildMeta('requires_development_build', fallbackField)
+    );
+  }
+
+  if (field === undefined || field === null) {
+    return createReportRow(
+      spec.label,
+      REPORT_STATUSES.COLLECTION_FAILED,
+      `${spec.property} field omitted by native module`,
+      buildMeta('collection_failed')
+    );
+  }
+
+  const isFieldObj = typeof field === 'object' && !Array.isArray(field);
+  const fieldApiLevel =
+    isFieldObj && typeof field.apiLevel === 'number' && Number.isFinite(field.apiLevel)
+      ? field.apiLevel
+      : effectiveApiLevel;
+  const rawStatusCode = isFieldObj && typeof field.statusCode === 'string' ? field.statusCode : null;
+  const rawStatus =
+    isFieldObj && typeof field.status === 'string' ? normalizeReportStatus(field.status) : null;
+  const rawDetail =
+    isFieldObj && typeof field.detail === 'string' && field.detail.trim() !== ''
+      ? field.detail.trim()
+      : null;
+  const rawValue = isFieldObj ? ('value' in field ? field.value : null) : field;
+
+  if (
+    rawStatusCode === 'unsupported_api' ||
+    rawStatus === REPORT_STATUSES.UNSUPPORTED_API ||
+    (typeof fieldApiLevel === 'number' && fieldApiLevel < spec.minApiLevel)
+  ) {
+    return createReportRow(
+      spec.label,
+      REPORT_STATUSES.UNSUPPORTED_API,
+      rawDetail || `${spec.property} requires Android API ${spec.minApiLevel}+`,
+      buildMeta('unsupported_api', field)
+    );
+  }
+
+  if (rawStatusCode === 'collection_failed' || rawStatus === REPORT_STATUSES.COLLECTION_FAILED) {
+    return createReportRow(
+      spec.label,
+      REPORT_STATUSES.COLLECTION_FAILED,
+      rawDetail || `Unexpected exception reading ${spec.property}`,
+      buildMeta('collection_failed', field)
+    );
+  }
+
+  const trimmedVal =
+    rawValue === null || rawValue === undefined ? '' : String(rawValue).trim();
+
+  if (rawStatusCode === 'unknown_value' || trimmedVal.toLowerCase() === 'unknown') {
+    return createReportRow(
+      spec.label,
+      REPORT_STATUSES.OEM_RESTRICTED,
+      rawDetail || `${spec.property} returned Android Build.UNKNOWN ('unknown')`,
+      buildMeta('unknown_value', field)
+    );
+  }
+
+  if (
+    rawStatusCode === 'unavailable' ||
+    (rawStatus !== null && rawStatus !== REPORT_STATUSES.AVAILABLE) ||
+    trimmedVal === ''
+  ) {
+    const resolvedStatus =
+      rawStatus && rawStatus !== REPORT_STATUSES.AVAILABLE
+        ? rawStatus
+        : REPORT_STATUSES.OEM_RESTRICTED;
+    return createReportRow(
+      spec.label,
+      resolvedStatus,
+      rawDetail || `${spec.property} returned null or empty by firmware`,
+      buildMeta(rawStatusCode || 'unavailable', field)
+    );
+  }
+
+  return createReportRow(
+    spec.label,
+    REPORT_STATUSES.AVAILABLE,
+    trimmedVal,
+    buildMeta('available', field)
+  );
 }
 
 function formatDeviceType(value) {
@@ -152,43 +413,6 @@ function formatBrightnessMode(value) {
   return modeNames[value] ?? NOT_AVAILABLE;
 }
 
-function formatCellularGeneration(value, permission, netInfoGen) {
-  const generations = Cellular.CellularGeneration;
-  const generationNames = {
-    [generations.CELLULAR_2G]: '2G',
-    [generations.CELLULAR_3G]: '3G',
-    [generations.CELLULAR_4G]: '4G',
-    [generations.CELLULAR_5G]: '5G',
-  };
-
-  if (generationNames[value]) {
-    return generationNames[value];
-  }
-
-  if (typeof netInfoGen === 'string' && netInfoGen.trim() !== '') {
-    return netInfoGen.toUpperCase();
-  }
-
-  if (permission && !permission.granted) {
-    return notAvailable('Phone state permission required');
-  }
-
-  return notAvailable('No active cellular data or SIM');
-}
-
-function formatYearClass(year) {
-  return typeof year === 'number' && Number.isFinite(year) && year > 0
-    ? `${year} (Estimated)`
-    : notAvailable('Unknown device profile');
-}
-
-function formatIpAddress(ip) {
-  if (typeof ip !== 'string' || ip.trim() === '' || ip === '0.0.0.0') {
-    return notAvailable('No active IPv4 address');
-  }
-  return ip.trim();
-}
-
 function formatOrientation(value) {
   const map = {
     [ScreenOrientation.Orientation.UNKNOWN]: 'Unknown',
@@ -218,7 +442,7 @@ function formatOrientationLock(value) {
 
 function formatAuthTypes(types) {
   if (!Array.isArray(types) || types.length === 0) {
-    return notAvailable('No biometric sensors');
+    return null;
   }
   const labels = {
     [LocalAuthentication.AuthenticationType.FINGERPRINT]: 'Fingerprint',
@@ -261,52 +485,126 @@ function formatExecutionEnvironment(env, expoGo) {
   return labels[env] || displayValue(env);
 }
 
-async function readMediaLibraryRows() {
-  try {
-    const permission = await MediaLibrary.getPermissionsAsync(false, ['photo', 'video']);
-    return [
-      {
-        label: 'Media library',
-        value: formatPermissionResponse(permission),
-      },
-    ];
-  } catch (error) {
-    const message = getErrorMessage(error);
-    if (message.toLowerCase().includes('expo go')) {
-      const audioPermission = await safeRaw('Media library (audio)', () =>
-        MediaLibrary.getPermissionsAsync(false, ['audio'])
-      );
-      return [
-        {
-          label: 'Media library (Photos & Videos)',
-          value: notAvailable('Restricted in Expo Go on Android'),
-        },
-        {
-          label: 'Media library (Audio)',
-          value: audioPermission
-            ? formatPermissionResponse(audioPermission)
-            : notAvailable('Permission check unavailable'),
-        },
-      ];
-    }
+async function readMediaLibraryRows(inExpoGo) {
+  const result = await safeProbe('Media library (Photos & Videos)', () =>
+    MediaLibrary.getPermissionsAsync(false, ['photo', 'video'])
+  );
 
-    console.warn('Unable to read Media library permission for the device report.', error);
+  if (result.ok) {
+    return [rowFromValue('Media library', result.value, formatPermissionResponse)];
+  }
+
+  const msg = String(result.error || '').toLowerCase();
+  if (inExpoGo || msg.includes('expo go')) {
+    const audioPerm = await safeProbe('Media library (Audio)', () =>
+      MediaLibrary.getPermissionsAsync(false, ['audio'])
+    );
     return [
-      {
-        label: 'Media library',
-        value: notAvailable('Permission check unavailable'),
-      },
+      createReportRow(
+        'Media library (Photos & Videos)',
+        REPORT_STATUSES.REQUIRES_DEV_BUILD,
+        'Expo Go on Android restricts photo/video permission inspection'
+      ),
+      rowFromProbe('Media library (Audio)', audioPerm, formatPermissionResponse),
     ];
   }
+
+  return [
+    createReportRow(
+      'Media library',
+      REPORT_STATUSES.COLLECTION_FAILED,
+      result.error || 'Permission check failed'
+    ),
+  ];
+}
+
+function buildBrightnessRow(label, probe) {
+  if (!probe.ok) {
+    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, probe.error);
+  }
+  const level = probe.value;
+  if (typeof level !== 'number' || !Number.isFinite(level)) {
+    return createReportRow(label, REPORT_STATUSES.OEM_RESTRICTED, 'Brightness value unavailable');
+  }
+  if (level <= -0.02) {
+    return createReportRow(
+      label,
+      REPORT_STATUSES.OEM_RESTRICTED,
+      'System returned override unavailable (-1 / Auto)'
+    );
+  }
+  if (level > 1.5) {
+    return createReportRow(
+      label,
+      REPORT_STATUSES.OEM_RESTRICTED,
+      `Unsupported OEM brightness scale (raw ${Math.round(level * 100)}%)`
+    );
+  }
+  return rowAvailable(label, formatBrightness(level));
+}
+
+function buildBatteryLevelRow(availProbe, levelProbe) {
+  if (!availProbe.ok) {
+    return createReportRow('Battery level', REPORT_STATUSES.COLLECTION_FAILED, availProbe.error);
+  }
+  if (availProbe.value === false) {
+    return createReportRow(
+      'Battery level',
+      REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+      'Battery API unsupported on this hardware'
+    );
+  }
+  if (!levelProbe.ok) {
+    return createReportRow('Battery level', REPORT_STATUSES.COLLECTION_FAILED, levelProbe.error);
+  }
+  const level = levelProbe.value;
+  if (typeof level !== 'number' || !Number.isFinite(level) || level < 0) {
+    return createReportRow(
+      'Battery level',
+      REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+      'Battery level unsupported by device HAL'
+    );
+  }
+  if (level > 1.05) {
+    return createReportRow(
+      'Battery level',
+      REPORT_STATUSES.OEM_RESTRICTED,
+      `Out-of-range battery reading (${level})`
+    );
+  }
+  return rowAvailable('Battery level', `${Math.min(100, Math.max(0, Math.round(level * 100)))}%`);
+}
+
+function buildBatteryDependentRow(label, availProbe, propProbe, formatter) {
+  if (!availProbe.ok) {
+    return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, availProbe.error);
+  }
+  if (availProbe.value === false) {
+    return createReportRow(
+      label,
+      REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+      'Battery API unsupported on this hardware'
+    );
+  }
+  return rowFromProbe(label, propProbe, formatter);
 }
 
 /**
- * Collects maximum legally accessible Android device diagnostics across 16+ categories.
- * Runs cleanly in Expo Go while automatically unlocking native Android APIs in Development Builds.
+ * Collects device diagnostics across 18 categories using supported Expo & native Android APIs
+ * with explicit 9-state status classification (Available, Requires Development Build, Permission Required,
+ * Restricted by Android, Unsupported Hardware, Unsupported API, OEM Restricted, Collection Failed, Not Tested).
  */
 export async function createDeviceReport() {
   const now = new Date();
   const inExpoGo = isRunningInExpoGo();
+  const deviceApiLevel =
+    Platform.OS === 'android'
+      ? typeof Device.platformApiLevel === 'number' && Number.isFinite(Device.platformApiLevel)
+        ? Device.platformApiLevel
+        : typeof Platform.Version === 'number' && Number.isFinite(Platform.Version)
+          ? Platform.Version
+          : null
+      : null;
 
   const getNetworkState = cacheAsync(() => Network.getNetworkStateAsync());
   const getNetInfoState = cacheAsync(() => NetInfo.fetch());
@@ -318,13 +616,6 @@ export async function createDeviceReport() {
     if (!supported) return null;
     return Battery.getBatteryLevelAsync();
   });
-  const getFreeDiskSpace = cacheAsync(() => Paths.availableDiskSpace);
-  const getTotalDiskCapacity = cacheAsync(() => Paths.totalDiskSpace);
-  const getPlatformFeaturesSet = cacheAsync(async () => {
-    if (Platform.OS !== 'android') return new Set();
-    const list = await Device.getPlatformFeaturesAsync();
-    return new Set((Array.isArray(list) ? list : []).filter((f) => typeof f === 'string' && f.length > 0));
-  });
 
   const screen = Dimensions.get('screen');
   const win = Dimensions.get('window');
@@ -333,109 +624,153 @@ export async function createDeviceReport() {
 
   const [
     nativeRes,
+    hwIdRes,
     gpuInfo,
-    featuresSet,
-    netInfoState,
-    networkState,
-    cellularPerm,
-    locationPerm,
-    rawBatteryLevel,
-    rawFreeDisk,
-    rawTotalDisk,
-    locationProviders,
-    sensorAvailability,
-    accessibilityInfo,
-    biometricsInfo,
-    displayExtras,
-    appExtras,
-    permissionsExtra,
-    hingeState,
+    featuresProbe,
+    netInfoProbe,
+    networkProbe,
+    ipProbe,
+    airplaneProbe,
+    cellularPermProbe,
+    locationPermProbe,
+    batteryAvailProbe,
+    batteryLevelProbe,
+    batteryStateProbe,
+    lowPowerProbe,
+    batteryOptProbe,
+    freeDiskProbe,
+    totalDiskProbe,
+    locationProvidersProbe,
+    sensorProbes,
+    accessibilityProbes,
+    biometricProbes,
+    displayProbes,
+    brightnessProbes,
+    appProbes,
+    permissionProbes,
+    btPermProbe,
+    hingeProbe,
     mediaPermissionRows,
-    uptimeMs,
-    maxHeapBytes,
-    isRootedHeuristic,
-    batteryOptEnabled,
-    brightnessExtras,
+    uptimeProbe,
+    maxHeapProbe,
+    rootedProbe,
+    cameraPermProbe,
+    androidIdProbe,
+    installTimeProbe,
   ] = await Promise.all([
     collectNativeDiagnostics(),
+    collectHardwareIdentifiers(deviceApiLevel),
     inspectGpuInfo(),
-    safeRaw('Platform features', getPlatformFeaturesSet, new Set()),
-    safeRaw('NetInfo state', getNetInfoState, null),
-    safeRaw('Network state', getNetworkState, null),
-    safeRaw('Cellular permission', getCellularPermission, null),
-    safeRaw('Location foreground permission', getLocationPermission, null),
-    safeRaw('Battery level', getBatteryLevel, null),
-    safeRaw('Free disk space', getFreeDiskSpace, null),
-    safeRaw('Total disk capacity', getTotalDiskCapacity, null),
-    safeRaw('Location providers', () => Location.getProviderStatusAsync(), null),
-    Promise.all([
-      safeRaw('Accelerometer', () => Accelerometer.isAvailableAsync(), false),
-      safeRaw('Gyroscope', () => Gyroscope.isAvailableAsync(), false),
-      safeRaw('Magnetometer', () => Magnetometer.isAvailableAsync(), false),
-      safeRaw('Barometer', () => Barometer.isAvailableAsync(), false),
-      safeRaw('Light sensor', () => LightSensor.isAvailableAsync(), false),
-      safeRaw('Pedometer', () => Pedometer.isAvailableAsync(), false),
-      safeRaw('Device motion', () => DeviceMotion.isAvailableAsync(), false),
-    ]),
-    Promise.all([
-      safeRaw('Screen reader', () => AccessibilityInfo.isScreenReaderEnabled(), null),
-      safeRaw('Accessibility service', () =>
-        Platform.OS === 'android' ? AccessibilityInfo.isAccessibilityServiceEnabled() : null
-      , null),
-      safeRaw('Reduce motion', () => AccessibilityInfo.isReduceMotionEnabled(), null),
-      safeRaw('High text contrast', () =>
-        Platform.OS === 'android' ? AccessibilityInfo.isHighTextContrastEnabled() : null
-      , null),
-      safeRaw('Invert colors', () => AccessibilityInfo.isInvertColorsEnabled(), null),
-      safeRaw('Grayscale', () => AccessibilityInfo.isGrayscaleEnabled(), null),
-      safeRaw('Recommended timeout', () =>
-        Platform.OS === 'android' ? AccessibilityInfo.getRecommendedTimeoutMillis(3000) : null
-      , null),
-    ]),
-    Promise.all([
-      safeRaw('Biometric hardware', () => LocalAuthentication.hasHardwareAsync(), null),
-      safeRaw('Biometric types', () => LocalAuthentication.supportedAuthenticationTypesAsync(), []),
-      safeRaw('Biometrics enrolled', () => LocalAuthentication.isEnrolledAsync(), null),
-      safeRaw('Enrolled security level', () => LocalAuthentication.getEnrolledLevelAsync(), null),
-    ]),
-    Promise.all([
-      safeRaw('Screen orientation', () => ScreenOrientation.getOrientationAsync(), null),
-      safeRaw('Orientation lock', () => ScreenOrientation.getOrientationLockAsync(), null),
-    ]),
-    Promise.all([
-      safeRaw('Last update time', () => Application.getLastUpdateTimeAsync(), null),
-      safeRaw('Install referrer', () =>
-        Platform.OS === 'android' ? Application.getInstallReferrerAsync() : null
-      , null),
-      safeRaw('WebView user agent', () => Constants.getWebViewUserAgentAsync(), null),
-    ]),
-    Promise.all([
-      safeRaw('Location background perm', () => Location.getBackgroundPermissionsAsync(), null),
-      safeRaw('Motion activity perm', () => Location.getMotionActivityPermissionsAsync(), null),
-      safeRaw('Audio recording perm', () => getRecordingPermissionsAsync(), null),
-      safeRaw('Brightness write perm', () => Brightness.getPermissionsAsync(), null),
-    ]),
-    safeRaw('Hinge state', () => (Hinge.isAvailable() ? Hinge.getHinge() : null), null),
-    readMediaLibraryRows(),
-    safeRaw('Uptime', () => Device.getUptimeAsync(), null),
-    safeRaw('Max JVM memory', () => Device.getMaxMemoryAsync(), null),
-    safeRaw('Rooted heuristic', () => Device.isRootedExperimentalAsync(), null),
-    safeRaw('Battery optimization', () =>
+    safeProbe('Platform features', async () => {
+      if (Platform.OS !== 'android') return [];
+      const list = await Device.getPlatformFeaturesAsync();
+      return (Array.isArray(list) ? list : []).filter((f) => typeof f === 'string' && f.length > 0);
+    }),
+    safeProbe('NetInfo state', getNetInfoState),
+    safeProbe('Network state', getNetworkState),
+    safeProbe('IPv4 address', () => Network.getIpAddressAsync()),
+    safeProbe('Airplane mode', () =>
+      Platform.OS === 'android' ? Network.isAirplaneModeEnabledAsync() : null
+    ),
+    safeProbe('Cellular permission', getCellularPermission),
+    safeProbe('Location foreground permission', getLocationPermission),
+    safeProbe('Battery availability', getBatteryAvailable),
+    safeProbe('Battery level', getBatteryLevel),
+    safeProbe('Battery state', async () => ((await getBatteryAvailable()) ? Battery.getBatteryStateAsync() : null)),
+    safeProbe('Low power mode', async () => ((await getBatteryAvailable()) ? Battery.isLowPowerModeEnabledAsync() : null)),
+    safeProbe('Battery optimization', () =>
       Platform.OS === 'android' ? Battery.isBatteryOptimizationEnabledAsync() : null
-    , null),
+    ),
+    safeProbe('Free disk space', async () => Paths.availableDiskSpace),
+    safeProbe('Total disk capacity', async () => Paths.totalDiskSpace),
+    safeProbe('Location providers', () => Location.getProviderStatusAsync()),
     Promise.all([
-      safeRaw('System brightness', () =>
-        Platform.OS === 'android' ? Brightness.getSystemBrightnessAsync() : null
-      , null),
-      safeRaw('Using system brightness', () =>
-        Platform.OS === 'android' ? Brightness.isUsingSystemBrightnessAsync() : null
-      , null),
+      safeProbe('Accelerometer', () => Accelerometer.isAvailableAsync()),
+      safeProbe('Gyroscope', () => Gyroscope.isAvailableAsync()),
+      safeProbe('Magnetometer', () => Magnetometer.isAvailableAsync()),
+      safeProbe('Barometer', () => Barometer.isAvailableAsync()),
+      safeProbe('Light sensor', () => LightSensor.isAvailableAsync()),
+      safeProbe('Pedometer', () => Pedometer.isAvailableAsync()),
+      safeProbe('Device motion', () => DeviceMotion.isAvailableAsync()),
     ]),
+    Promise.all([
+      safeProbe('Screen reader', () => AccessibilityInfo.isScreenReaderEnabled()),
+      safeProbe('Accessibility service', () =>
+        Platform.OS === 'android' ? AccessibilityInfo.isAccessibilityServiceEnabled() : null
+      ),
+      safeProbe('Reduce motion', () => AccessibilityInfo.isReduceMotionEnabled()),
+      safeProbe('High text contrast', () =>
+        Platform.OS === 'android' ? AccessibilityInfo.isHighTextContrastEnabled() : null
+      ),
+      safeProbe('Invert colors', () => AccessibilityInfo.isInvertColorsEnabled()),
+      safeProbe('Grayscale', () => AccessibilityInfo.isGrayscaleEnabled()),
+      safeProbe('Recommended timeout', () =>
+        Platform.OS === 'android' ? AccessibilityInfo.getRecommendedTimeoutMillis(3000) : null
+      ),
+    ]),
+    Promise.all([
+      safeProbe('Biometric hardware', () => LocalAuthentication.hasHardwareAsync()),
+      safeProbe('Biometric types', () => LocalAuthentication.supportedAuthenticationTypesAsync()),
+      safeProbe('Biometrics enrolled', () => LocalAuthentication.isEnrolledAsync()),
+      safeProbe('Enrolled security level', () => LocalAuthentication.getEnrolledLevelAsync()),
+    ]),
+    Promise.all([
+      safeProbe('Screen orientation', () => ScreenOrientation.getOrientationAsync()),
+      safeProbe('Orientation lock', () => ScreenOrientation.getOrientationLockAsync()),
+    ]),
+    Promise.all([
+      safeProbe('Brightness mode', () =>
+        Platform.OS === 'android' ? Brightness.getSystemBrightnessModeAsync() : null
+      ),
+      safeProbe('Current brightness', () => Brightness.getBrightnessAsync()),
+      safeProbe('System brightness', () =>
+        Platform.OS === 'android' ? Brightness.getSystemBrightnessAsync() : null
+      ),
+      safeProbe('Using system brightness', () =>
+        Platform.OS === 'android' ? Brightness.isUsingSystemBrightnessAsync() : null
+      ),
+    ]),
+    Promise.all([
+      safeProbe('Last update time', () => Application.getLastUpdateTimeAsync()),
+      safeProbe('Install referrer', () =>
+        Platform.OS === 'android' ? Application.getInstallReferrerAsync() : null
+      ),
+      safeProbe('WebView user agent', () => Constants.getWebViewUserAgentAsync()),
+    ]),
+    Promise.all([
+      safeProbe('Location background perm', () => Location.getBackgroundPermissionsAsync()),
+      safeProbe('Motion activity perm', () => Location.getMotionActivityPermissionsAsync()),
+      safeProbe('Audio recording perm', () => getRecordingPermissionsAsync()),
+      safeProbe('Brightness write perm', () => Brightness.getPermissionsAsync()),
+    ]),
+    safeProbe('Bluetooth Connect perm', async () => {
+      if (Platform.OS !== 'android' || Platform.Version < 31 || inExpoGo) {
+        return null;
+      }
+      return PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT);
+    }),
+    safeProbe('Hinge state', async () => ({
+      available: Boolean(Hinge.isAvailable()),
+      state: Hinge.isAvailable() ? Hinge.getHinge() : null,
+    })),
+    readMediaLibraryRows(inExpoGo),
+    safeProbe('Uptime', () => Device.getUptimeAsync()),
+    safeProbe('Max JVM memory', () => Device.getMaxMemoryAsync()),
+    safeProbe('Rooted heuristic', () => Device.isRootedExperimentalAsync()),
+    safeProbe('Camera perm', () => Camera.getCameraPermissionsAsync()),
+    safeProbe('Android ID', async () =>
+      Platform.OS === 'android' ? Application.getAndroidId() : null
+    ),
+    safeProbe('Installation time', () => Application.getInstallationTimeAsync()),
   ]);
 
   const nativeAvailable = nativeRes.available && nativeRes.data !== null;
   const nativeData = nativeRes.data || {};
+
+  const featuresSet = new Set(featuresProbe.ok && Array.isArray(featuresProbe.value) ? featuresProbe.value : []);
+  const featureCatalogReady = Platform.OS === 'android' && featuresProbe.ok && featuresSet.size > 0;
   const hasFeature = (flag) => featuresSet.has(flag);
+  const missingFeature = (flag) => featureCatalogReady && !featuresSet.has(flag);
 
   // 1. Device Identity
   const nativeIdentity = nativeData.identityAndOs || {};
@@ -444,67 +779,140 @@ export async function createDeviceReport() {
     title: 'Device Identity',
     group: 'core',
     rows: [
-      makeRow('Brand', displayValue(Device.brand)),
-      makeRow('Manufacturer', displayValue(Device.manufacturer)),
-      makeRow('Model name', displayValue(Device.modelName)),
-      makeRow('Device name', displayValue(Device.deviceName)),
-      makeRow('Design name (codename)', displayValue(Device.designName)),
-      makeRow('Product name', displayValue(Device.productName)),
-      makeRow('Device type', formatDeviceType(Device.deviceType)),
-      makeRow('Physical device', displayValue(Device.isDevice)),
-      makeRow('Device year class', formatYearClass(Device.deviceYearClass)),
-      makeRow('Board', devBuildOrValue(nativeAvailable, nativeIdentity.board)),
-      makeRow('Hardware platform', devBuildOrValue(nativeAvailable, nativeIdentity.hardware)),
-      makeRow('Device SKU', devBuildOrValue(nativeAvailable, nativeIdentity.sku)),
-      makeRow('Bootloader version', devBuildOrValue(nativeAvailable, nativeIdentity.bootloader)),
-      makeRow('Baseband / radio version', devBuildOrValue(nativeAvailable, nativeIdentity.radioVersion)),
-      makeRow('Hardware serial', notAvailable(ANDROID_RESTRICTED_10)),
+      rowFromValue('Brand', Device.brand),
+      rowFromValue('Manufacturer', Device.manufacturer),
+      rowFromValue('Model name', Device.modelName),
+      rowFromValue('Device name', Device.deviceName),
+      rowFromValue('Design name (codename)', Device.designName),
+      rowFromValue('Product name', Device.productName),
+      rowFromValue('Device type', Device.deviceType, formatDeviceType),
+      rowFromValue('Physical device', Device.isDevice),
+      typeof Device.deviceYearClass === 'number' &&
+      Number.isFinite(Device.deviceYearClass) &&
+      Device.deviceYearClass > 0
+        ? rowAvailable('Device year class', `${Device.deviceYearClass} (Estimated)`)
+        : createReportRow(
+            'Device year class',
+            REPORT_STATUSES.OEM_RESTRICTED,
+            'Unknown device profile in Year Class table'
+          ),
+      ...HARDWARE_IDENTIFIER_SPECS.map((spec) =>
+        resolveHardwareIdentifierRow({
+          spec,
+          hwIdRes,
+          nativeRes,
+          nativeIdentity,
+          deviceApiLevel,
+        })
+      ),
+      resolveNativeField('Baseband / radio version', nativeRes, nativeIdentity, 'radioVersion', displayValue, {
+        expoGoResolve: () =>
+          missingFeature('android.hardware.telephony')
+            ? createReportRow(
+                'Baseband / radio version',
+                REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+                'Device has no cellular baseband radio'
+              )
+            : null,
+      }),
+      createReportRow(
+        'Hardware serial',
+        REPORT_STATUSES.RESTRICTED_BY_ANDROID,
+        'Build.getSerial() requires READ_PRIVILEGED_PHONE_STATE on Android 10+'
+      ),
     ],
   };
 
   // 2. Hardware Capabilities & Peripherals
   const nativeHw = nativeData.hardware || {};
+  const hingeAvailable = hingeProbe.ok ? hingeProbe.value?.available : false;
+  const hingeState = hingeProbe.ok ? hingeProbe.value?.state : null;
+
   const hardwareSection = {
     id: 'hardware',
     title: 'Hardware Capabilities',
     group: 'hardware',
     rows: [
-      makeRow(
-        'NFC hardware',
-        nativeAvailable
-          ? displayValue(nativeHw.nfcPresent)
-          : displayValue(hasFeature('android.hardware.nfc'))
-      ),
-      makeRow('NFC enabled', devBuildOrValue(nativeAvailable, nativeHw.nfcEnabled)),
-      makeRow('NFC HCE', displayValue(hasFeature('android.hardware.nfc.hce'))),
-      makeRow('Bluetooth', displayValue(hasFeature('android.hardware.bluetooth'))),
-      makeRow('Bluetooth LE', displayValue(hasFeature('android.hardware.bluetooth_le'))),
-      makeRow('Bluetooth enabled', devBuildOrValue(nativeAvailable, nativeHw.bluetoothEnabled)),
-      makeRow('USB Host (OTG)', displayValue(hasFeature('android.hardware.usb.host'))),
-      makeRow('USB Accessory', displayValue(hasFeature('android.hardware.usb.accessory'))),
-      makeRow(
+      nativeAvailable
+        ? resolveNativeField('NFC hardware', nativeRes, nativeHw, 'nfcPresent')
+        : rowFromValue('NFC hardware', hasFeature('android.hardware.nfc')),
+      resolveNativeField('NFC enabled', nativeRes, nativeHw, 'nfcEnabled', displayValue, {
+        expoGoResolve: () =>
+          missingFeature('android.hardware.nfc')
+            ? createReportRow(
+                'NFC enabled',
+                REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+                'Device has no NFC adapter'
+              )
+            : null,
+      }),
+      rowFromValue('NFC HCE', hasFeature('android.hardware.nfc.hce')),
+      nativeAvailable
+        ? resolveNativeField('Bluetooth', nativeRes, nativeHw, 'bluetoothPresent')
+        : rowFromValue('Bluetooth', hasFeature('android.hardware.bluetooth')),
+      rowFromValue('Bluetooth LE', hasFeature('android.hardware.bluetooth_le')),
+      resolveNativeField('Bluetooth enabled', nativeRes, nativeHw, 'bluetoothEnabled', displayValue, {
+        expoGoResolve: () =>
+          missingFeature('android.hardware.bluetooth')
+            ? createReportRow(
+                'Bluetooth enabled',
+                REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+                'Device has no Bluetooth adapter'
+              )
+            : null,
+      }),
+      rowFromValue('USB Host (OTG)', hasFeature('android.hardware.usb.host')),
+      rowFromValue('USB Accessory', hasFeature('android.hardware.usb.accessory')),
+      resolveNativeField(
         'Connected USB devices',
-        devBuildOrValue(
-          nativeAvailable,
-          Array.isArray(nativeHw.usbDevices) && nativeHw.usbDevices.length > 0
-            ? nativeHw.usbDevices.join(', ')
-            : nativeAvailable
-              ? 'None connected'
-              : null
-        )
+        nativeRes,
+        nativeHw,
+        'usbDevices',
+        (list) => (Array.isArray(list) ? (list.length > 0 ? list.join(', ') : 'None connected') : NOT_AVAILABLE),
+        {
+          expoGoResolve: () =>
+            missingFeature('android.hardware.usb.host')
+              ? createReportRow(
+                  'Connected USB devices',
+                  REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+                  'Device does not support USB Host (OTG)'
+                )
+              : null,
+        }
       ),
-      makeRow('Wi-Fi Direct', displayValue(hasFeature('android.hardware.wifi.direct'))),
-      makeRow('Wi-Fi Aware', displayValue(hasFeature('android.hardware.wifi.aware'))),
-      makeRow('eSIM (eUICC)', displayValue(hasFeature('android.hardware.telephony.euicc'))),
-      makeRow('IR blaster', displayValue(hasFeature('android.hardware.consumerir'))),
-      makeRow('Ultra-Wideband (UWB)', displayValue(hasFeature('android.hardware.uwb'))),
-      makeRow('Vulkan hardware', displayValue(hasFeature('android.hardware.vulkan.level'))),
-      makeRow('Foldable hinge API', displayValue(Hinge.isAvailable())),
-      makeRow(
-        'Foldable hinge state',
-        hingeState ? `${hingeState.status} (${Math.round(hingeState.angle)}°)` : notAvailable('Not a foldable or unspanned')
-      ),
-      makeRow('Declared OS feature flags', featuresSet.size > 0 ? String(featuresSet.size) : NOT_AVAILABLE),
+      rowFromValue('Wi-Fi Direct', hasFeature('android.hardware.wifi.direct')),
+      rowFromValue('Wi-Fi Aware', hasFeature('android.hardware.wifi.aware')),
+      rowFromValue('eSIM (eUICC)', hasFeature('android.hardware.telephony.euicc')),
+      rowFromValue('IR blaster', hasFeature('android.hardware.consumerir')),
+      rowFromValue('Ultra-Wideband (UWB)', hasFeature('android.hardware.uwb')),
+      rowFromValue('Vulkan hardware', hasFeature('android.hardware.vulkan.level')),
+      hingeProbe.ok
+        ? rowFromValue('Foldable hinge API', hingeAvailable)
+        : createReportRow('Foldable hinge API', REPORT_STATUSES.COLLECTION_FAILED, hingeProbe.error),
+      !hingeProbe.ok
+        ? createReportRow('Foldable hinge state', REPORT_STATUSES.COLLECTION_FAILED, hingeProbe.error)
+        : hingeState
+          ? rowAvailable('Foldable hinge state', `${hingeState.status} (${Math.round(hingeState.angle)}°)`)
+          : hingeAvailable
+            ? rowAvailable('Foldable hinge state', 'Unspanned / angle unavailable')
+            : createReportRow(
+                'Foldable hinge state',
+                REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+                'Not a foldable device with hinge sensor'
+              ),
+      featuresProbe.ok
+        ? featuresSet.size > 0
+          ? rowAvailable('Declared OS feature flags', String(featuresSet.size))
+          : createReportRow(
+              'Declared OS feature flags',
+              REPORT_STATUSES.UNSUPPORTED_API,
+              'Platform feature list unavailable'
+            )
+        : createReportRow(
+            'Declared OS feature flags',
+            REPORT_STATUSES.COLLECTION_FAILED,
+            featuresProbe.error
+          ),
     ],
   };
 
@@ -515,21 +923,31 @@ export async function createDeviceReport() {
     title: 'CPU & Processor',
     group: 'hardware',
     rows: [
-      makeRow('Supported CPU ABIs', displayValue(Device.supportedCpuArchitectures)),
-      makeRow('SoC manufacturer', devBuildOrValue(nativeAvailable, nativeIdentity.socManufacturer)),
-      makeRow('SoC model', devBuildOrValue(nativeAvailable, nativeIdentity.socModel)),
-      makeRow('Logical CPU cores', devBuildOrValue(nativeAvailable, nativeCpuMem.cpuCoreCount)),
-      makeRow('Thermal status', devBuildOrValue(nativeAvailable, nativeCpuMem.thermalStatus)),
-      makeRow(
-        'Thermal headroom',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeCpuMem.thermalHeadroom === 'number'
-            ? `${(nativeCpuMem.thermalHeadroom * 100).toFixed(0)}% of threshold`
-            : null
-        )
+      rowFromValue('Supported CPU ABIs', Device.supportedCpuArchitectures),
+      resolveNativeField('64-bit ABIs', nativeRes, nativeIdentity, 'supported64BitAbis', (arr) =>
+        Array.isArray(arr) ? (arr.length > 0 ? arr.join(', ') : 'None (32-bit only)') : NOT_AVAILABLE
       ),
-      makeRow('Raw /proc/cpuinfo & cpufreq', notAvailable('Restricted by Android SELinux')),
+      resolveNativeField('32-bit ABIs', nativeRes, nativeIdentity, 'supported32BitAbis', (arr) =>
+        Array.isArray(arr) ? (arr.length > 0 ? arr.join(', ') : 'None (64-bit only)') : NOT_AVAILABLE
+      ),
+      resolveNativeField('SoC manufacturer', nativeRes, nativeIdentity, 'socManufacturer'),
+      resolveNativeField('SoC model', nativeRes, nativeIdentity, 'socModel'),
+      resolveNativeField('Logical CPU cores', nativeRes, nativeCpuMem, 'cpuCoreCount'),
+      resolveNativeField('Thermal status', nativeRes, nativeCpuMem, 'thermalStatus'),
+      resolveNativeField('Thermal headroom', nativeRes, nativeCpuMem, 'thermalHeadroom', (v) =>
+        typeof v === 'number' && Number.isFinite(v)
+          ? v === 0
+            ? '0% of threshold (At thermal limit)'
+            : `${Math.round(v * 100)}% of threshold`
+          : NOT_AVAILABLE
+      ),
+      resolveNativeField('Sustained performance mode', nativeRes, nativeCpuMem, 'sustainedPerformanceSupported'),
+      resolveNativeField('Doze / device idle mode', nativeRes, nativeCpuMem, 'deviceIdleMode'),
+      createReportRow(
+        'Per-core CPU clocks & /proc/cpuinfo',
+        REPORT_STATUSES.RESTRICTED_BY_ANDROID,
+        'SELinux blocks /sys cpufreq sysfs reads; Android offers no public CPU MHz SDK API'
+      ),
     ],
   };
 
@@ -539,30 +957,40 @@ export async function createDeviceReport() {
     title: 'RAM & Memory',
     group: 'hardware',
     rows: [
-      makeRow('Total RAM', formatDataSize(Device.totalMemory)),
-      makeRow('Total RAM (bytes)', formatExactBytes(Device.totalMemory)),
-      makeRow('App JVM max heap', formatDataSize(maxHeapBytes)),
-      makeRow('Live available RAM', devBuildOrValue(nativeAvailable, nativeCpuMem.availMemBytes, formatDataSize)),
-      makeRow('Live used RAM (derived)', devBuildOrValue(nativeAvailable, nativeCpuMem.usedMemBytes, formatDataSize)),
-      makeRow('Low-memory warning state', devBuildOrValue(nativeAvailable, nativeCpuMem.lowMemory)),
-      makeRow('Low-memory threshold', devBuildOrValue(nativeAvailable, nativeCpuMem.lowMemThresholdBytes, formatDataSize)),
-      makeRow(
-        'Low-RAM device class',
-        nativeAvailable ? displayValue(nativeCpuMem.isLowRamDevice) : displayValue(hasFeature('android.hardware.ram.low'))
+      rowFromValue('Total RAM', Device.totalMemory, formatDataSize),
+      rowFromValue('Total RAM (bytes)', Device.totalMemory, formatExactBytes),
+      rowFromProbe('App JVM max heap', maxHeapProbe, formatDataSize),
+      resolveNativeField('Live available RAM', nativeRes, nativeCpuMem, 'availMemBytes', formatDataSize),
+      resolveNativeField('Live used RAM (derived)', nativeRes, nativeCpuMem, 'usedMemBytes', formatDataSize),
+      resolveNativeField('Low-memory warning state', nativeRes, nativeCpuMem, 'lowMemory'),
+      resolveNativeField('Low-memory threshold', nativeRes, nativeCpuMem, 'lowMemThresholdBytes', formatDataSize),
+      nativeAvailable
+        ? resolveNativeField('Low-RAM device class', nativeRes, nativeCpuMem, 'isLowRamDevice')
+        : rowFromValue('Low-RAM device class', hasFeature('android.hardware.ram.low')),
+      resolveNativeField('App process PSS memory', nativeRes, nativeCpuMem, 'processPssKb', (kb) =>
+        typeof kb === 'number' && Number.isFinite(kb) && kb > 0 ? formatDataSize(kb * 1024) : NOT_AVAILABLE
       ),
-      makeRow(
-        'App process PSS memory',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeCpuMem.processPssKb === 'number' ? nativeCpuMem.processPssKb * 1024 : null,
-          formatDataSize
-        )
+      resolveNativeField('App memory breakdown', nativeRes, nativeCpuMem, 'processMemoryBreakdown', (b) => {
+        if (!b || typeof b !== 'object') return NOT_AVAILABLE;
+        const parts = [];
+        if (typeof b.javaHeapKb === 'number') parts.push(`Java ${formatDataSize(b.javaHeapKb * 1024)}`);
+        if (typeof b.nativeHeapKb === 'number') parts.push(`Native ${formatDataSize(b.nativeHeapKb * 1024)}`);
+        if (typeof b.graphicsKb === 'number') parts.push(`Graphics ${formatDataSize(b.graphicsKb * 1024)}`);
+        if (typeof b.codeKb === 'number') parts.push(`Code ${formatDataSize(b.codeKb * 1024)}`);
+        if (typeof b.stackKb === 'number') parts.push(`Stack ${formatDataSize(b.stackKb * 1024)}`);
+        return parts.length > 0 ? parts.join(' · ') : NOT_AVAILABLE;
+      }),
+      createReportRow(
+        'Hardware RAM type / kernel /proc/meminfo',
+        REPORT_STATUSES.RESTRICTED_BY_ANDROID,
+        'SELinux restricts raw /proc/meminfo; Android has no public API for LPDDR speed/type'
       ),
-      makeRow('Raw /proc/meminfo', notAvailable('Restricted by Android SELinux')),
     ],
   };
 
   // 5. Internal & External Storage
+  const rawTotalDisk = totalDiskProbe.ok ? totalDiskProbe.value : null;
+  const rawFreeDisk = freeDiskProbe.ok ? freeDiskProbe.value : null;
   const validTotalDisk =
     typeof rawTotalDisk === 'number' && Number.isFinite(rawTotalDisk) && rawTotalDisk > 0;
   const validFreeDisk =
@@ -572,179 +1000,186 @@ export async function createDeviceReport() {
   const usedDiskPct = validDiskPair ? Math.round((usedDiskBytes / rawTotalDisk) * 100) : null;
   const freeDiskPct = validDiskPair ? Math.round((rawFreeDisk / rawTotalDisk) * 100) : null;
   const nativeStorage = nativeData.storage || {};
-  const volumesSummary = Array.isArray(nativeStorage.volumes)
-    ? nativeStorage.volumes
-        .map((v) => {
-          const kind = v.isRemovable ? 'Removable' : v.isPrimary ? 'Primary' : 'Secondary';
-          const sizePart = typeof v.totalBytes === 'number' ? ` — ${formatDataSize(v.freeBytes)} free / ${formatDataSize(v.totalBytes)}` : '';
-          return `${v.description || kind} (${kind}, ${v.state}${sizePart})`;
-        })
-        .join('; ')
-    : null;
 
   const storageSection = {
     id: 'storage',
     title: 'Storage',
     group: 'hardware',
     rows: [
-      makeRow('Total capacity', formatDataSize(rawTotalDisk)),
-      makeRow(
-        'Available space',
-        freeDiskPct !== null ? `${formatDataSize(rawFreeDisk)} (${freeDiskPct}%)` : formatDataSize(rawFreeDisk)
-      ),
-      makeRow(
-        'Used space',
-        usedDiskPct !== null ? `${formatDataSize(usedDiskBytes)} (${usedDiskPct}%)` : NOT_AVAILABLE
-      ),
-      makeRow('Available space (bytes)', formatExactBytes(rawFreeDisk)),
-      makeRow('Total capacity (bytes)', formatExactBytes(rawTotalDisk)),
-      makeRow('System partition total', devBuildOrValue(nativeAvailable, nativeStorage.systemTotalBytes, formatDataSize)),
-      makeRow('System partition free', devBuildOrValue(nativeAvailable, nativeStorage.systemFreeBytes, formatDataSize)),
-      makeRow('Storage volumes (SD / USB)', devBuildOrValue(nativeAvailable, volumesSummary)),
-      makeRow('Own app code size', devBuildOrValue(nativeAvailable, nativeStorage.appBytes, formatDataSize)),
-      makeRow('Own app data size', devBuildOrValue(nativeAvailable, nativeStorage.dataBytes, formatDataSize)),
-      makeRow('Own app cache size', devBuildOrValue(nativeAvailable, nativeStorage.cacheBytes, formatDataSize)),
+      totalDiskProbe.ok
+        ? rowFromValue('Total capacity', rawTotalDisk, formatDataSize, REPORT_STATUSES.COLLECTION_FAILED, 'Disk capacity invalid')
+        : createReportRow('Total capacity', REPORT_STATUSES.COLLECTION_FAILED, totalDiskProbe.error),
+      freeDiskProbe.ok
+        ? validFreeDisk
+          ? rowAvailable(
+              'Available space',
+              freeDiskPct !== null ? `${formatDataSize(rawFreeDisk)} (${freeDiskPct}%)` : formatDataSize(rawFreeDisk)
+            )
+          : createReportRow('Available space', REPORT_STATUSES.COLLECTION_FAILED, 'Free space reading invalid')
+        : createReportRow('Available space', REPORT_STATUSES.COLLECTION_FAILED, freeDiskProbe.error),
+      !totalDiskProbe.ok || !freeDiskProbe.ok
+        ? createReportRow('Used space', REPORT_STATUSES.COLLECTION_FAILED, totalDiskProbe.error || freeDiskProbe.error)
+        : usedDiskPct !== null
+          ? rowAvailable('Used space', `${formatDataSize(usedDiskBytes)} (${usedDiskPct}%)`)
+          : createReportRow('Used space', REPORT_STATUSES.COLLECTION_FAILED, 'Unable to compute used disk space'),
+      rowFromProbe('Available space (bytes)', freeDiskProbe, formatExactBytes, REPORT_STATUSES.COLLECTION_FAILED),
+      rowFromProbe('Total capacity (bytes)', totalDiskProbe, formatExactBytes, REPORT_STATUSES.COLLECTION_FAILED),
+      resolveNativeField('System partition total', nativeRes, nativeStorage, 'systemTotalBytes', formatDataSize),
+      resolveNativeField('System partition free', nativeRes, nativeStorage, 'systemFreeBytes', formatDataSize),
+      resolveNativeField('Storage volumes (SD / USB)', nativeRes, nativeStorage, 'volumes', (list) => {
+        if (!Array.isArray(list)) return NOT_AVAILABLE;
+        if (list.length === 0) return 'No mounted volumes reported';
+        return list
+          .map((v) => {
+            const kind = v.isRemovable ? 'Removable' : v.isPrimary ? 'Primary' : 'Secondary';
+            const sizePart =
+              typeof v.totalBytes === 'number'
+                ? ` — ${formatDataSize(v.freeBytes)} free / ${formatDataSize(v.totalBytes)}`
+                : v.sizeNote
+                  ? ` — ${v.sizeNote}`
+                  : '';
+            return `${v.description || kind} (${kind}, ${v.state}${sizePart})`;
+          })
+          .join('; ');
+      }),
+      resolveNativeField('Own app code size', nativeRes, nativeStorage, 'appBytes', formatDataSize),
+      resolveNativeField('Own app data size', nativeRes, nativeStorage, 'dataBytes', formatDataSize),
+      resolveNativeField('Own app cache size', nativeRes, nativeStorage, 'cacheBytes', formatDataSize),
     ],
   };
 
   // 6. Battery Diagnostics
   const nativeBattery = nativeData.battery || {};
-  const [rawBatteryState, rawLowPower] = await Promise.all([
-    safeRaw('Battery state', async () => ((await getBatteryAvailable()) ? Battery.getBatteryStateAsync() : null), null),
-    safeRaw('Low power mode', async () => ((await getBatteryAvailable()) ? Battery.isLowPowerModeEnabledAsync() : null), null),
-  ]);
+  const rawBatteryLevel = batteryAvailProbe.ok && batteryAvailProbe.value ? batteryLevelProbe.value : null;
+
   const batterySection = {
     id: 'battery',
     title: 'Battery Diagnostics',
     group: 'hardware',
     rows: [
-      makeRow('Battery level', formatBatteryLevel(rawBatteryLevel)),
-      makeRow('Charging state', formatBatteryState(rawBatteryState)),
-      makeRow('Low power mode', displayValue(rawLowPower)),
-      makeRow('Battery optimization active', displayValue(batteryOptEnabled)),
-      makeRow('Power source', devBuildOrValue(nativeAvailable, nativeBattery.powerSource)),
-      makeRow('Battery health', devBuildOrValue(nativeAvailable, nativeBattery.health)),
-      makeRow(
-        'Temperature',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeBattery.temperatureC === 'number' ? `${nativeBattery.temperatureC.toFixed(1)} °C` : null
-        )
+      buildBatteryLevelRow(batteryAvailProbe, batteryLevelProbe),
+      buildBatteryDependentRow('Charging state', batteryAvailProbe, batteryStateProbe, formatBatteryState),
+      buildBatteryDependentRow('Low power mode', batteryAvailProbe, lowPowerProbe, displayValue),
+      Platform.OS === 'android'
+        ? rowFromProbe('Battery optimization active', batteryOptProbe)
+        : createReportRow('Battery optimization active', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      resolveNativeField('Battery present', nativeRes, nativeBattery, 'present'),
+      resolveNativeField('Power source', nativeRes, nativeBattery, 'powerSource'),
+      resolveNativeField('Charging HAL active', nativeRes, nativeBattery, 'isCharging'),
+      resolveNativeField('Estimated time to full', nativeRes, nativeBattery, 'chargeTimeRemainingMs', (v) =>
+        typeof v === 'string' ? v : formatDurationMs(v)
       ),
-      makeRow(
-        'Voltage',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeBattery.voltageMv === 'number' ? `${nativeBattery.voltageMv} mV` : null
-        )
+      resolveNativeField('Battery health', nativeRes, nativeBattery, 'health'),
+      resolveNativeField('Temperature', nativeRes, nativeBattery, 'temperatureC', (t) =>
+        typeof t === 'number' && Number.isFinite(t) ? `${t.toFixed(1)} °C` : NOT_AVAILABLE
       ),
-      makeRow('Battery chemistry', devBuildOrValue(nativeAvailable, nativeBattery.technology)),
-      makeRow(
-        'Remaining charge counter',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeBattery.chargeCounterMicroAh === 'number'
-            ? `${Math.round(nativeBattery.chargeCounterMicroAh / 1000)} mAh`
-            : null
-        )
+      resolveNativeField('Voltage', nativeRes, nativeBattery, 'voltageMv', (v) =>
+        typeof v === 'number' && Number.isFinite(v) ? `${v} mV` : NOT_AVAILABLE
       ),
-      makeRow(
-        'Instantaneous current',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeBattery.currentNowMicroA === 'number'
-            ? `${Math.round(nativeBattery.currentNowMicroA / 1000)} mA`
-            : null
-        )
+      resolveNativeField('Battery chemistry', nativeRes, nativeBattery, 'technology'),
+      resolveNativeField('Remaining charge counter', nativeRes, nativeBattery, 'chargeCounterMicroAh', (u) =>
+        typeof u === 'number' && Number.isFinite(u) ? `${Math.round(u / 1000)} mAh` : NOT_AVAILABLE
       ),
-      makeRow(
-        'Charge cycle count (API 34+)',
-        devBuildOrValue(nativeAvailable, nativeBattery.cycleCount, (v) =>
-          typeof v === 'number' ? String(v) : notAvailable('Unsupported by OEM HAL or Android < 14')
-        )
+      resolveNativeField('Instantaneous current', nativeRes, nativeBattery, 'currentNowMicroA', (u) =>
+        typeof u === 'number' && Number.isFinite(u) ? `${Math.round(u / 1000)} mA` : NOT_AVAILABLE
       ),
+      resolveNativeField('Average current', nativeRes, nativeBattery, 'currentAverageMicroA', (u) =>
+        typeof u === 'number' && Number.isFinite(u) ? `${Math.round(u / 1000)} mA` : NOT_AVAILABLE
+      ),
+      resolveNativeField('Energy counter', nativeRes, nativeBattery, 'energyCounterNwh', (nwh) =>
+        typeof nwh === 'number' && Number.isFinite(nwh) ? `${(nwh / 1_000_000).toFixed(2)} mWh` : NOT_AVAILABLE
+      ),
+      resolveNativeField('Charge cycle count (API 34+)', nativeRes, nativeBattery, 'cycleCount'),
     ],
   };
 
   // 7. Display & Graphics
   const nativeDisplay = nativeData.display || {};
-  const [orientationVal, orientationLockVal] = displayExtras;
-  const [sysBrightnessVal, usingSysBrightnessVal] = brightnessExtras;
+  const [orientationProbe, orientationLockProbe] = displayProbes;
+  const [brightModeProbe, currBrightProbe, sysBrightProbe, usingSysBrightProbe] = brightnessProbes;
+  const gpuError = gpuInfo?.error || null;
+  const buildGpuRow = (label, val, format = displayValue) =>
+    gpuError
+      ? createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, gpuError)
+      : rowFromValue(label, val, format, REPORT_STATUSES.OEM_RESTRICTED, 'GL parameter omitted by GPU driver');
+
   const displaySection = {
     id: 'display',
     title: 'Display & Graphics',
     group: 'hardware',
     rows: [
-      makeRow(
+      rowAvailable(
         'Screen width (pixels)',
         Number.isFinite(screen.width) && Number.isFinite(pixelRatio)
           ? `${Math.round(screen.width * pixelRatio)} px`
           : NOT_AVAILABLE
       ),
-      makeRow(
+      rowAvailable(
         'Screen height (pixels)',
         Number.isFinite(screen.height) && Number.isFinite(pixelRatio)
           ? `${Math.round(screen.height * pixelRatio)} px`
           : NOT_AVAILABLE
       ),
-      makeRow(
+      rowAvailable(
         'Logical screen size',
         Number.isFinite(screen.width) && Number.isFinite(screen.height)
           ? `${Math.round(screen.width)} × ${Math.round(screen.height)} dp`
           : NOT_AVAILABLE
       ),
-      makeRow(
+      rowAvailable(
         'App window size',
         Number.isFinite(win.width) && Number.isFinite(win.height)
           ? `${Math.round(win.width)} × ${Math.round(win.height)} dp`
           : NOT_AVAILABLE
       ),
-      makeRow('Pixel ratio', Number.isFinite(pixelRatio) ? `${pixelRatio}x` : NOT_AVAILABLE),
-      makeRow('Font scale', Number.isFinite(fontScale) ? `${fontScale.toFixed(2)}x` : NOT_AVAILABLE),
-      makeRow('Orientation', formatOrientation(orientationVal)),
-      makeRow('Orientation lock', formatOrientationLock(orientationLockVal)),
-      makeRow('System color scheme', displayValue(Appearance.getColorScheme())),
-      makeRow('RTL layout active', displayValue(I18nManager.isRTL)),
-      makeRow('Brightness mode', Platform.OS === 'android' ? await safeRead('Brightness mode', () => Brightness.getSystemBrightnessModeAsync(), formatBrightnessMode) : notAvailable('Android only')),
-      makeRow('Current brightness', await safeRead('Current brightness', () => Brightness.getBrightnessAsync(), formatBrightness)),
-      makeRow('System brightness', Platform.OS === 'android' ? formatBrightness(sysBrightnessVal) : notAvailable('Android only')),
-      makeRow('Using system brightness', displayValue(usingSysBrightnessVal)),
-      makeRow('GPU vendor (OpenGL ES)', gpuInfo?.vendor ? displayValue(gpuInfo.vendor) : notAvailable('GL probe unavailable')),
-      makeRow('GPU renderer', gpuInfo?.renderer ? displayValue(gpuInfo.renderer) : notAvailable('GL probe unavailable')),
-      makeRow('OpenGL ES / WebGL version', gpuInfo?.version ? displayValue(gpuInfo.version) : notAvailable('GL probe unavailable')),
-      makeRow('GLSL version', gpuInfo?.shadingLanguageVersion ? displayValue(gpuInfo.shadingLanguageVersion) : notAvailable('GL probe unavailable')),
-      makeRow('Max GL texture size', gpuInfo?.maxTextureSize ? `${gpuInfo.maxTextureSize} px` : notAvailable('GL probe unavailable')),
-      makeRow(
-        'Refresh rate',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeDisplay.refreshRateHz === 'number' ? `${nativeDisplay.refreshRateHz.toFixed(1)} Hz` : null
-        )
+      rowAvailable('Pixel ratio', Number.isFinite(pixelRatio) ? `${pixelRatio}x` : NOT_AVAILABLE),
+      rowAvailable('Font scale', Number.isFinite(fontScale) ? `${fontScale.toFixed(2)}x` : NOT_AVAILABLE),
+      rowFromProbe('Orientation', orientationProbe, formatOrientation),
+      rowFromProbe('Orientation lock', orientationLockProbe, formatOrientationLock),
+      rowFromValue('System color scheme', Appearance.getColorScheme()),
+      rowFromValue('RTL layout active', I18nManager.isRTL),
+      Platform.OS === 'android'
+        ? rowFromProbe('Brightness mode', brightModeProbe, formatBrightnessMode)
+        : createReportRow('Brightness mode', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      buildBrightnessRow('Current brightness', currBrightProbe),
+      Platform.OS === 'android'
+        ? buildBrightnessRow('System brightness', sysBrightProbe)
+        : createReportRow('System brightness', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      Platform.OS === 'android'
+        ? rowFromProbe('Using system brightness', usingSysBrightProbe)
+        : createReportRow('Using system brightness', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      buildGpuRow('GPU vendor (OpenGL ES)', gpuInfo?.vendor),
+      buildGpuRow('GPU renderer', gpuInfo?.renderer),
+      buildGpuRow('OpenGL ES / WebGL version', gpuInfo?.version),
+      buildGpuRow('GLSL version', gpuInfo?.shadingLanguageVersion),
+      buildGpuRow('Max GL texture size', gpuInfo?.maxTextureSize, (s) =>
+        typeof s === 'number' && Number.isFinite(s) && s > 0 ? `${s} px` : NOT_AVAILABLE
       ),
-      makeRow(
-        'Supported display modes',
-        devBuildOrValue(
-          nativeAvailable,
-          Array.isArray(nativeDisplay.supportedModes) && nativeDisplay.supportedModes.length > 0
-            ? nativeDisplay.supportedModes.join(', ')
-            : null
-        )
+      resolveNativeField('Refresh rate', nativeRes, nativeDisplay, 'refreshRateHz', (hz) =>
+        typeof hz === 'number' && Number.isFinite(hz) ? `${hz.toFixed(1)} Hz` : NOT_AVAILABLE
       ),
-      makeRow('HDR display', devBuildOrValue(nativeAvailable, nativeDisplay.isHdr)),
-      makeRow('Wide color gamut', devBuildOrValue(nativeAvailable, nativeDisplay.isWideColorGamut)),
-      makeRow(
-        'Estimated diagonal size',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeDisplay.estimatedDiagonalInches === 'number'
-            ? `${nativeDisplay.estimatedDiagonalInches.toFixed(2)} in (Estimated)`
-            : null
-        )
+      resolveNativeField('Supported display modes', nativeRes, nativeDisplay, 'supportedModes'),
+      resolveNativeField('HDR display', nativeRes, nativeDisplay, 'isHdr'),
+      resolveNativeField('Supported HDR formats', nativeRes, nativeDisplay, 'hdrTypes'),
+      resolveNativeField('Wide color gamut', nativeRes, nativeDisplay, 'isWideColorGamut'),
+      resolveNativeField('Physical DPI', nativeRes, nativeDisplay, 'densityDpi', (dpi) => {
+        if (typeof dpi !== 'number') return NOT_AVAILABLE;
+        const x = getAvailableFieldValue(nativeDisplay, 'xdpi');
+        const y = getAvailableFieldValue(nativeDisplay, 'ydpi');
+        if (typeof x === 'number' && typeof y === 'number') {
+          return `${dpi} dpi (X ${Math.round(x)} / Y ${Math.round(y)} ppi)`;
+        }
+        return `${dpi} dpi`;
+      }),
+      resolveNativeField('Estimated diagonal size', nativeRes, nativeDisplay, 'estimatedDiagonalInches', (inch) =>
+        typeof inch === 'number' && Number.isFinite(inch) ? `${inch.toFixed(2)} in (Estimated)` : NOT_AVAILABLE
       ),
     ],
   };
 
   // 8. Network & Wi-Fi
+  const netInfoState = netInfoProbe.ok ? netInfoProbe.value : null;
+  const networkState = networkProbe.ok ? networkProbe.value : null;
   const netDetails = netInfoState?.details || {};
   const nativeNet = nativeData.network || {};
   const cleanBssid =
@@ -753,311 +1188,670 @@ export async function createDeviceReport() {
     netDetails.bssid.trim() !== ''
       ? netDetails.bssid
       : null;
-  const wifiLocationHint = locationPerm?.granted
-    ? 'Unavailable (Ensure Location/GPS toggle is ON)'
-    : 'Requires Fine Location permission & GPS ON';
+  const locationPerm = locationPermProbe.ok ? locationPermProbe.value : null;
+  const isConnected = networkState?.isConnected ?? netInfoState?.isConnected;
+  const effectiveType = networkState?.type ?? netInfoState?.type;
+  const onWifi = netInfoState?.type === 'wifi' || effectiveType === 'WIFI';
+  const wifiMissingHw = missingFeature('android.hardware.wifi');
+
+  const buildWifiIdentityRow = (label, resolvedVal) => {
+    if (wifiMissingHw) {
+      return createReportRow(label, REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'Device has no Wi-Fi hardware');
+    }
+    if (!onWifi) {
+      return rowAvailable(label, 'Inactive (Not connected to Wi-Fi)');
+    }
+    if (resolvedVal) {
+      return rowAvailable(label, resolvedVal);
+    }
+    if (!locationPerm?.granted) {
+      return createReportRow(
+        label,
+        REPORT_STATUSES.PERMISSION_REQUIRED,
+        'Requires Fine Location permission & device Location ON'
+      );
+    }
+    if (inExpoGo) {
+      return createReportRow(
+        label,
+        REPORT_STATUSES.REQUIRES_DEV_BUILD,
+        'Ensure Location toggle is ON; Expo Go restricts Wi-Fi SSID/BSSID access'
+      );
+    }
+    return createReportRow(
+      label,
+      REPORT_STATUSES.RESTRICTED_BY_ANDROID,
+      'Masked (Ensure Location/GPS toggle is ON)'
+    );
+  };
+
+  const buildIpRow = () => {
+    if (!ipProbe.ok) {
+      return createReportRow('IPv4 address', REPORT_STATUSES.COLLECTION_FAILED, ipProbe.error);
+    }
+    const ip = typeof ipProbe.value === 'string' ? ipProbe.value.trim() : '';
+    if (!ip || ip === '0.0.0.0') {
+      return isConnected === false
+        ? rowAvailable('IPv4 address', 'None (Offline)')
+        : rowAvailable('IPv4 address', 'None assigned (IPv6-only or offline)');
+    }
+    return rowAvailable('IPv4 address', ip);
+  };
 
   const networkSection = {
     id: 'network',
     title: 'Network & Wi-Fi',
     group: 'connectivity',
     rows: [
-      makeRow('Connection type', formatNetworkType(networkState?.type ?? netInfoState?.type)),
-      makeRow('Connected', displayValue(networkState?.isConnected ?? netInfoState?.isConnected)),
-      makeRow('Internet reachable', displayValue(networkState?.isInternetReachable ?? netInfoState?.isInternetReachable)),
-      makeRow('IPv4 address', await safeRead('IPv4 address', () => Network.getIpAddressAsync(), formatIpAddress)),
-      makeRow('Subnet mask', displayValue(netDetails.subnet)),
-      makeRow('Metered / expensive network', displayValue(netDetails.isConnectionExpensive)),
-      makeRow('Wi-Fi adapter enabled', displayValue(netInfoState?.isWifiEnabled)),
-      makeRow('Airplane mode', Platform.OS === 'android' ? await safeRead('Airplane mode', () => Network.isAirplaneModeEnabledAsync()) : notAvailable('Android only')),
-      makeRow(
-        'Wi-Fi SSID',
-        netInfoState?.type === 'wifi'
-          ? netDetails.ssid
-            ? displayValue(netDetails.ssid)
-            : notAvailable(inExpoGo ? `${wifiLocationHint} / Expo Go restricted` : wifiLocationHint)
-          : notAvailable('Not connected to Wi-Fi')
+      !networkProbe.ok && !netInfoProbe.ok
+        ? createReportRow('Connection type', REPORT_STATUSES.COLLECTION_FAILED, networkProbe.error || netInfoProbe.error)
+        : rowFromValue('Connection type', effectiveType, formatNetworkType),
+      rowFromValue('Connected', isConnected),
+      rowFromValue('Internet reachable', networkState?.isInternetReachable ?? netInfoState?.isInternetReachable),
+      buildIpRow(),
+      onWifi
+        ? rowFromValue('Subnet mask', netDetails.subnet, displayValue, REPORT_STATUSES.OEM_RESTRICTED, 'Subnet mask unavailable')
+        : rowAvailable('Subnet mask', 'Inactive (Not connected to Wi-Fi)'),
+      isConnected
+        ? rowFromValue('Metered / expensive network', netDetails.isConnectionExpensive)
+        : rowAvailable('Metered / expensive network', 'Not applicable (Offline)'),
+      wifiMissingHw
+        ? createReportRow('Wi-Fi adapter enabled', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'Device has no Wi-Fi hardware')
+        : rowFromValue('Wi-Fi adapter enabled', netInfoState?.isWifiEnabled),
+      Platform.OS === 'android'
+        ? rowFromProbe('Airplane mode', airplaneProbe)
+        : createReportRow('Airplane mode', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      buildWifiIdentityRow('Wi-Fi SSID', netDetails.ssid),
+      buildWifiIdentityRow('Wi-Fi BSSID', cleanBssid),
+      wifiMissingHw
+        ? createReportRow('Wi-Fi signal strength (%)', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No Wi-Fi hardware')
+        : onWifi
+          ? typeof netDetails.strength === 'number'
+            ? rowAvailable('Wi-Fi signal strength (%)', `${netDetails.strength}%`)
+            : createReportRow('Wi-Fi signal strength (%)', REPORT_STATUSES.OEM_RESTRICTED, 'Strength unavailable')
+          : rowAvailable('Wi-Fi signal strength (%)', 'Inactive (Not connected to Wi-Fi)'),
+      wifiMissingHw
+        ? createReportRow('Wi-Fi frequency', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No Wi-Fi hardware')
+        : onWifi
+          ? rowFromValue('Wi-Fi frequency', netDetails.frequency, formatFrequencyMhz, REPORT_STATUSES.OEM_RESTRICTED, 'Frequency unavailable')
+          : rowAvailable('Wi-Fi frequency', 'Inactive (Not connected to Wi-Fi)'),
+      wifiMissingHw
+        ? createReportRow('Wi-Fi link speed (Tx / Rx)', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No Wi-Fi hardware')
+        : onWifi
+          ? typeof netDetails.linkSpeed === 'number'
+            ? rowAvailable(
+                'Wi-Fi link speed (Tx / Rx)',
+                `${netDetails.linkSpeed} Mbps` +
+                  (typeof netDetails.txLinkSpeed === 'number' && typeof netDetails.rxLinkSpeed === 'number'
+                    ? ` (Tx ${netDetails.txLinkSpeed} / Rx ${netDetails.rxLinkSpeed} Mbps)`
+                    : '')
+              )
+            : createReportRow('Wi-Fi link speed (Tx / Rx)', REPORT_STATUSES.OEM_RESTRICTED, 'Link speed unavailable')
+          : rowAvailable('Wi-Fi link speed (Tx / Rx)', 'Inactive (Not connected to Wi-Fi)'),
+      resolveNativeField('Supported Wi-Fi bands & standards', nativeRes, nativeNet, 'wifiCapabilities', displayValue, {
+        expoGoResolve: () =>
+          wifiMissingHw
+            ? createReportRow('Supported Wi-Fi bands & standards', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No Wi-Fi hardware')
+            : null,
+      }),
+      resolveNativeField('Wi-Fi standard', nativeRes, nativeNet, 'wifiStandard', displayValue, {
+        expoGoResolve: () =>
+          wifiMissingHw
+            ? createReportRow('Wi-Fi standard', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No Wi-Fi hardware')
+            : !onWifi
+              ? rowAvailable('Wi-Fi standard', 'Inactive (Not connected to Wi-Fi)')
+              : null,
+      }),
+      resolveNativeField(
+        'Wi-Fi RSSI',
+        nativeRes,
+        nativeNet,
+        'wifiRssiDbm',
+        (v) => (typeof v === 'string' ? v : formatDbm(v)),
+        {
+          expoGoResolve: () =>
+            wifiMissingHw
+              ? createReportRow('Wi-Fi RSSI', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No Wi-Fi hardware')
+              : !onWifi
+                ? rowAvailable('Wi-Fi RSSI', 'Inactive (Not connected to Wi-Fi)')
+                : null,
+        }
       ),
-      makeRow(
-        'Wi-Fi BSSID',
-        netInfoState?.type === 'wifi'
-          ? cleanBssid
-            ? displayValue(cleanBssid)
-            : notAvailable(inExpoGo ? `${wifiLocationHint} / Expo Go restricted` : wifiLocationHint)
-          : notAvailable('Not connected to Wi-Fi')
+      resolveNativeField('Network interface', nativeRes, nativeNet, 'interfaceName'),
+      resolveNativeField('DNS servers', nativeRes, nativeNet, 'dnsServers'),
+      resolveNativeField('IPv6 addresses', nativeRes, nativeNet, 'ipv6Addresses'),
+      resolveNativeField('Interface MTU', nativeRes, nativeNet, 'mtu', (m) =>
+        typeof m === 'string' ? m : m ? `${m} bytes` : NOT_AVAILABLE
       ),
-      makeRow(
-        'Wi-Fi signal strength',
-        typeof netDetails.strength === 'number'
-          ? `${netDetails.strength}%`
-          : notAvailable('Not on Wi-Fi or unavailable')
+      resolveNativeField('Estimated link speed (Down / Up)', nativeRes, nativeNet, 'downstreamKbps', (down) => {
+        if (typeof down === 'string') return down;
+        if (typeof down !== 'number') return NOT_AVAILABLE;
+        const up = getAvailableFieldValue(nativeNet, 'upstreamKbps');
+        return typeof up === 'number'
+          ? `${(down / 1000).toFixed(1)} / ${(up / 1000).toFixed(1)} Mbps`
+          : `${(down / 1000).toFixed(1)} Mbps down`;
+      }),
+      resolveNativeField('Data Saver state', nativeRes, nativeNet, 'restrictBackgroundStatus'),
+      resolveNativeField('VPN active', nativeRes, nativeNet, 'isVpn'),
+      createReportRow(
+        'Hardware Wi-Fi MAC',
+        REPORT_STATUSES.RESTRICTED_BY_ANDROID,
+        'Masked to 02:00:00:00:00:00 for ordinary apps on Android 6–15'
       ),
-      makeRow('Wi-Fi frequency', formatFrequencyMhz(netDetails.frequency)),
-      makeRow(
-        'Wi-Fi link speed (Tx / Rx)',
-        typeof netDetails.linkSpeed === 'number'
-          ? `${netDetails.linkSpeed} Mbps` +
-              (typeof netDetails.txLinkSpeed === 'number' && typeof netDetails.rxLinkSpeed === 'number'
-                ? ` (Tx ${netDetails.txLinkSpeed} / Rx ${netDetails.rxLinkSpeed} Mbps)`
-                : '')
-          : NOT_AVAILABLE
-      ),
-      makeRow('Wi-Fi standard', devBuildOrValue(nativeAvailable, nativeNet.wifiStandard)),
-      makeRow('Wi-Fi RSSI', devBuildOrValue(nativeAvailable, nativeNet.wifiRssiDbm, formatDbm)),
-      makeRow('Network interface', devBuildOrValue(nativeAvailable, nativeNet.interfaceName)),
-      makeRow('DNS servers', devBuildOrValue(nativeAvailable, nativeNet.dnsServers)),
-      makeRow('IPv6 addresses', devBuildOrValue(nativeAvailable, nativeNet.ipv6Addresses)),
-      makeRow('Interface MTU', devBuildOrValue(nativeAvailable, nativeNet.mtu, (m) => (m ? `${m} bytes` : NOT_AVAILABLE))),
-      makeRow('VPN active', devBuildOrValue(nativeAvailable, nativeNet.isVpn)),
-      makeRow('Hardware Wi-Fi MAC', notAvailable('Masked by Android 6–15 privacy policy')),
     ],
   };
 
   // 9. SIM & Cellular
   const nativeCell = nativeData.cellular || {};
-  const [rawCarrier, rawIsoCountry, rawMcc, rawMnc, rawGen] = await Promise.all([
-    safeRaw('Carrier name', () => Cellular.getCarrierNameAsync(), null),
-    safeRaw('ISO country code', () => Cellular.getIsoCountryCodeAsync(), null),
-    safeRaw('MCC', () => Cellular.getMobileCountryCodeAsync(), null),
-    safeRaw('MNC', () => Cellular.getMobileNetworkCodeAsync(), null),
-    safeRaw('Cellular generation', () => Cellular.getCellularGenerationAsync(), null),
+  const cellularPerm = cellularPermProbe.ok ? cellularPermProbe.value : null;
+  const noTelephonyHw = missingFeature('android.hardware.telephony');
+
+  const [carrierProbe, isoProbe, mccProbe, mncProbe, cellGenProbe] = await Promise.all([
+    safeProbe('Carrier name', () => Cellular.getCarrierNameAsync()),
+    safeProbe('ISO country code', () => Cellular.getIsoCountryCodeAsync()),
+    safeProbe('MCC', () => Cellular.getMobileCountryCodeAsync()),
+    safeProbe('MNC', () => Cellular.getMobileNetworkCodeAsync()),
+    safeProbe('Cellular generation', () => Cellular.getCellularGenerationAsync()),
   ]);
-  const carrierFinal = rawCarrier || netDetails.carrier || nativeCell.networkOperatorName || null;
-  const subsText = Array.isArray(nativeCell.subscriptions) && nativeCell.subscriptions.length > 0
-    ? nativeCell.subscriptions
-        .map((s) => `SIM ${Number(s.slotIndex) + 1}: ${s.carrierName || s.displayName || 'Unknown'}${s.isEmbedded ? ' (eSIM)' : ''}`)
-        .join('; ')
-    : null;
+
+  const rawCarrier = carrierProbe.ok ? carrierProbe.value : null;
+  const nativeOperator = getAvailableFieldValue(nativeCell, 'networkOperatorName');
+  const carrierFinal =
+    rawCarrier ||
+    netDetails.carrier ||
+    (nativeOperator && nativeOperator !== 'No registered carrier' ? nativeOperator : null);
+
+  const buildCellularGenRow = () => {
+    if (noTelephonyHw) {
+      return createReportRow(
+        'Cellular generation',
+        REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+        'Device has no cellular telephony hardware'
+      );
+    }
+    if (!cellGenProbe.ok) {
+      return createReportRow('Cellular generation', REPORT_STATUSES.COLLECTION_FAILED, cellGenProbe.error);
+    }
+    const genMap = {
+      [Cellular.CellularGeneration.CELLULAR_2G]: '2G',
+      [Cellular.CellularGeneration.CELLULAR_3G]: '3G',
+      [Cellular.CellularGeneration.CELLULAR_4G]: '4G',
+      [Cellular.CellularGeneration.CELLULAR_5G]: '5G',
+    };
+    if (genMap[cellGenProbe.value]) {
+      return rowAvailable('Cellular generation', genMap[cellGenProbe.value]);
+    }
+    if (typeof netDetails.cellularGeneration === 'string' && netDetails.cellularGeneration.trim() !== '') {
+      return rowAvailable('Cellular generation', netDetails.cellularGeneration.toUpperCase());
+    }
+    if (cellularPerm && !cellularPerm.granted) {
+      return createReportRow(
+        'Cellular generation',
+        REPORT_STATUSES.PERMISSION_REQUIRED,
+        'Requires READ_PHONE_STATE permission'
+      );
+    }
+    return rowAvailable('Cellular generation', 'No active cellular data or SIM');
+  };
+
+  const buildSimTextRow = (label, probe, transform = displayValue, missingText = 'No ready SIM') => {
+    if (noTelephonyHw) {
+      return createReportRow(label, REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'Device has no cellular hardware');
+    }
+    if (!probe.ok) {
+      return createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, probe.error);
+    }
+    const val = probe.value ? transform(probe.value) : null;
+    if (!val || val === NOT_AVAILABLE) {
+      return rowAvailable(label, missingText);
+    }
+    return rowAvailable(label, val);
+  };
+
+  const noTelephonyExpoFallback = (label) => () =>
+    noTelephonyHw
+      ? createReportRow(label, REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'Device has no cellular hardware')
+      : null;
 
   const cellularSection = {
     id: 'cellular',
     title: 'SIM & Cellular',
     group: 'connectivity',
     rows: [
-      makeRow('Carrier name', carrierFinal ? displayValue(carrierFinal) : notAvailable('No ready SIM or carrier')),
-      makeRow('ISO country code', rawIsoCountry ? String(rawIsoCountry).trim().toUpperCase() : notAvailable('SIM unavailable')),
-      makeRow('Mobile country code (MCC)', rawMcc ? displayValue(rawMcc) : notAvailable('SIM unavailable')),
-      makeRow('Mobile network code (MNC)', rawMnc ? displayValue(rawMnc) : notAvailable('SIM unavailable')),
-      makeRow('Cellular generation', formatCellularGeneration(rawGen, cellularPerm, netDetails.cellularGeneration)),
-      makeRow('Active modem slots', devBuildOrValue(nativeAvailable, nativeCell.activeModemCount)),
-      makeRow('Cellular data state', devBuildOrValue(nativeAvailable, nativeCell.dataState)),
-      makeRow('Roaming', devBuildOrValue(nativeAvailable, nativeCell.isNetworkRoaming)),
-      makeRow(
-        'Active SIM / eSIM profiles',
-        devBuildOrValue(
-          nativeAvailable,
-          subsText || (nativeCell.hasPhoneStatePermission === false ? notAvailable('READ_PHONE_STATE required') : null)
-        )
+      noTelephonyHw
+        ? createReportRow('Carrier name', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'Device has no cellular hardware')
+        : !carrierProbe.ok && !carrierFinal
+          ? createReportRow('Carrier name', REPORT_STATUSES.COLLECTION_FAILED, carrierProbe.error)
+          : rowAvailable('Carrier name', carrierFinal || 'No ready SIM or carrier'),
+      buildSimTextRow('ISO country code', isoProbe, (s) => String(s).trim().toUpperCase()),
+      buildSimTextRow('Mobile country code (MCC)', mccProbe),
+      buildSimTextRow('Mobile network code (MNC)', mncProbe),
+      buildCellularGenRow(),
+      resolveNativeField('Active modem slots', nativeRes, nativeCell, 'activeModemCount', displayValue, {
+        expoGoResolve: noTelephonyExpoFallback('Active modem slots'),
+      }),
+      resolveNativeField('Voice / SMS capable', nativeRes, nativeCell, 'voiceCapable', (voice) => {
+        if (typeof voice !== 'boolean') return NOT_AVAILABLE;
+        const sms = getAvailableFieldValue(nativeCell, 'smsCapable');
+        return `Voice: ${voice ? 'Yes' : 'No'}${typeof sms === 'boolean' ? ` · SMS: ${sms ? 'Yes' : 'No'}` : ''}`;
+      }, {
+        expoGoResolve: noTelephonyExpoFallback('Voice / SMS capable'),
+      }),
+      resolveNativeField('Cellular data state', nativeRes, nativeCell, 'dataState', displayValue, {
+        expoGoResolve: noTelephonyExpoFallback('Cellular data state'),
+      }),
+      resolveNativeField('Roaming', nativeRes, nativeCell, 'isNetworkRoaming', displayValue, {
+        expoGoResolve: noTelephonyExpoFallback('Roaming'),
+      }),
+      resolveNativeField('Active SIM / eSIM profiles', nativeRes, nativeCell, 'subscriptions', (list) => {
+        if (!Array.isArray(list)) return NOT_AVAILABLE;
+        if (list.length === 0) return 'No active SIM inserted';
+        return list
+          .map(
+            (s) =>
+              `SIM ${Number(s.slotIndex) + 1}: ${s.carrierName || s.displayName || 'Unknown'}${
+                s.isEmbedded ? ' (eSIM)' : ''
+              }`
+          )
+          .join('; ');
+      }, {
+        expoGoResolve: noTelephonyExpoFallback('Active SIM / eSIM profiles'),
+      }),
+      resolveNativeField('Serving cell type', nativeRes, nativeCell, 'servingCellType', displayValue, {
+        expoGoResolve: noTelephonyExpoFallback('Serving cell type'),
+      }),
+      resolveNativeField('Signal quality level (0–4)', nativeRes, nativeCell, 'signalLevel', (v) =>
+        typeof v === 'number' ? `${v} / 4` : typeof v === 'string' ? v : NOT_AVAILABLE, {
+          expoGoResolve: noTelephonyExpoFallback('Signal quality level (0–4)'),
+        }
       ),
-      makeRow('Serving cell type', devBuildOrValue(nativeAvailable, nativeCell.servingCellType)),
-      makeRow('Signal strength (dBm)', devBuildOrValue(nativeAvailable, nativeCell.signalDbm, formatDbm)),
-      makeRow('IMEI / IMSI / ICCID', notAvailable(ANDROID_RESTRICTED_10)),
+      resolveNativeField('Signal strength (dBm)', nativeRes, nativeCell, 'signalDbm', formatDbm, {
+        expoGoResolve: noTelephonyExpoFallback('Signal strength (dBm)'),
+      }),
+      createReportRow(
+        'IMEI / IMSI / ICCID',
+        REPORT_STATUSES.RESTRICTED_BY_ANDROID,
+        'Requires READ_PRIVILEGED_PHONE_STATE on Android 10+'
+      ),
     ],
   };
 
   // 10. Sensors Inventory
-  const [accelAvail, gyroAvail, magAvail, baroAvail, lightAvail, pedoAvail, motionAvail] = sensorAvailability;
+  const [accelProbe, gyroProbe, magProbe, baroProbe, lightProbe, pedoProbe, motionProbe] = sensorProbes;
   const nativeSensors = nativeData.sensors || {};
-  const sensorsListPreview = Array.isArray(nativeSensors.sensors) && nativeSensors.sensors.length > 0
-    ? nativeSensors.sensors.map((s) => `${s.name} (${s.vendor})`).join(', ')
-    : null;
+  const formatSensorRow = (label, probe) =>
+    probe.ok
+      ? rowFromValue(label, Boolean(probe.value))
+      : createReportRow(label, REPORT_STATUSES.COLLECTION_FAILED, probe.error);
+
   const sensorsSection = {
     id: 'sensors',
     title: 'Sensors Inventory',
     group: 'sensors_media',
     rows: [
-      makeRow('Accelerometer', displayValue(accelAvail)),
-      makeRow('Gyroscope', displayValue(gyroAvail)),
-      makeRow('Magnetometer (Compass)', displayValue(magAvail)),
-      makeRow('Barometer (Pressure)', displayValue(baroAvail)),
-      makeRow('Ambient Light Sensor', displayValue(lightAvail)),
-      makeRow('Pedometer (Step Counter)', displayValue(pedoAvail)),
-      makeRow('Device Motion (Fusion)', displayValue(motionAvail)),
-      makeRow('Hinge Angle Sensor', displayValue(Boolean(hingeState))),
-      makeRow('Total hardware sensors', devBuildOrValue(nativeAvailable, nativeSensors.totalCount)),
-      makeRow('Full native sensor list', devBuildOrValue(nativeAvailable, sensorsListPreview)),
+      formatSensorRow('Accelerometer', accelProbe),
+      formatSensorRow('Gyroscope', gyroProbe),
+      formatSensorRow('Magnetometer (Compass)', magProbe),
+      formatSensorRow('Barometer (Pressure)', baroProbe),
+      formatSensorRow('Ambient Light Sensor', lightProbe),
+      formatSensorRow('Pedometer (Step Counter)', pedoProbe),
+      formatSensorRow('Device Motion (Fusion)', motionProbe),
+      rowFromValue('Hinge Angle Sensor', Boolean(hingeAvailable)),
+      resolveNativeField('Total hardware sensors', nativeRes, nativeSensors, 'totalCount'),
+      resolveNativeField('Wake-up sensors', nativeRes, nativeSensors, 'wakeUpCount'),
+      resolveNativeField('Full native sensor list', nativeRes, nativeSensors, 'sensors', (list) => {
+        if (!Array.isArray(list)) return NOT_AVAILABLE;
+        if (list.length === 0) return 'No hardware sensors reported';
+        return list.map((s) => `${s.name} (${s.vendor})`).join(', ');
+      }),
     ],
   };
 
   // 11. Camera Hardware
-  const nativeCameras = Array.isArray(nativeData.cameras) ? nativeData.cameras : [];
-  const cameraSummaryRows = nativeCameras.map((cam) => {
-    const mp = typeof cam.megapixels === 'number' ? `${cam.megapixels.toFixed(1)} MP` : 'Unknown MP';
-    const focal = Array.isArray(cam.focalLengthsMm) && cam.focalLengthsMm.length > 0 ? `${cam.focalLengthsMm[0]}mm` : '';
-    const aperture = Array.isArray(cam.apertures) && cam.apertures.length > 0 ? `f/${cam.apertures[0]}` : '';
-    const extras = [mp, cam.pixelArray, aperture, focal, cam.hardwareLevel, cam.supportsOis ? 'OIS' : null, cam.supportsRaw ? 'RAW' : null]
-      .filter(Boolean)
-      .join(' · ');
-    return makeRow(`Camera ${cam.id} (${cam.facing})`, extras);
-  });
+  const nativeCameras = nativeData.cameras || {};
+  const cameraMissingHw = missingFeature('android.hardware.camera.any');
+  const lensesFieldValue = getAvailableFieldValue(nativeCameras, 'lenses');
+  const cameraSummaryRows = Array.isArray(lensesFieldValue)
+    ? lensesFieldValue.map((cam) => {
+        const mp = typeof cam.megapixels === 'number' ? `${cam.megapixels.toFixed(1)} MP` : 'Unknown MP';
+        const focal = Array.isArray(cam.focalLengthsMm) && cam.focalLengthsMm.length > 0 ? `${cam.focalLengthsMm[0]}mm` : '';
+        const aperture = Array.isArray(cam.apertures) && cam.apertures.length > 0 ? `f/${cam.apertures[0]}` : '';
+        const physCount = typeof cam.physicalCameraCount === 'number' && cam.physicalCameraCount > 0
+          ? `${cam.physicalCameraCount} physical`
+          : null;
+        const extras = [
+          mp,
+          cam.pixelArray,
+          cam.sensorSizeMm,
+          aperture,
+          focal,
+          cam.hardwareLevel,
+          cam.supportsOis ? 'OIS' : null,
+          cam.supportsRaw ? 'RAW' : null,
+          cam.hasFlash ? 'Flash' : null,
+          physCount,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        return rowAvailable(`Camera ${cam.id} (${cam.facing})`, extras);
+      })
+    : [
+        resolveNativeField('Per-lens Camera2 specs', nativeRes, nativeCameras, 'lenses', displayValue, {
+          expoGoResolve: () =>
+            cameraMissingHw
+              ? createReportRow(
+                  'Per-lens Camera2 specs',
+                  REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+                  'Device reports no camera hardware'
+                )
+              : null,
+        }),
+      ];
 
   const cameraSection = {
     id: 'camera',
     title: 'Camera Hardware',
     group: 'sensors_media',
     rows: [
-      makeRow('Camera hardware present', displayValue(hasFeature('android.hardware.camera.any'))),
-      makeRow('Front camera present', displayValue(hasFeature('android.hardware.camera.front'))),
-      makeRow('Flash supported', displayValue(hasFeature('android.hardware.camera.flash'))),
-      makeRow('Autofocus supported', displayValue(hasFeature('android.hardware.camera.autofocus'))),
-      makeRow('RAW capture capability', displayValue(hasFeature('android.hardware.camera.capability.raw'))),
-      makeRow('Concurrent multi-camera', displayValue(hasFeature('android.hardware.camera.concurrent'))),
-      makeRow('ML Kit barcode scanner', displayValue(CameraView.isModernBarcodeScannerAvailable)),
-      makeRow('ML Kit document scanner', displayValue(CameraView.isDocumentScannerAvailable)),
-      ...(nativeAvailable
-        ? cameraSummaryRows.length > 0
-          ? cameraSummaryRows
-          : [makeRow('Camera2 lenses', NOT_AVAILABLE)]
-        : [makeRow('Per-lens Camera2 specs (MP, f/, OIS)', notAvailable(DEV_BUILD_REQUIRED))]),
+      rowFromValue('Camera hardware present', hasFeature('android.hardware.camera.any')),
+      rowFromValue('Front camera present', hasFeature('android.hardware.camera.front')),
+      rowFromValue('Flash supported', hasFeature('android.hardware.camera.flash')),
+      rowFromValue('Autofocus supported', hasFeature('android.hardware.camera.autofocus')),
+      rowFromValue('RAW capture capability', hasFeature('android.hardware.camera.capability.raw')),
+      rowFromValue('Concurrent multi-camera', hasFeature('android.hardware.camera.concurrent')),
+      rowFromValue('ML Kit barcode scanner', CameraView.isModernBarcodeScannerAvailable),
+      rowFromValue('ML Kit document scanner', CameraView.isDocumentScannerAvailable),
+      ...cameraSummaryRows,
     ],
   };
 
   // 12. Android OS & Accessibility
-  const [a11yReader, a11yService, a11yMotion, a11yContrast, a11yInvert, a11yGray, a11yTimeout] = accessibilityInfo;
-  const [, , webViewUa] = appExtras;
+  const [a11yReader, a11yService, a11yMotion, a11yContrast, a11yInvert, a11yGray, a11yTimeout] = accessibilityProbes;
+  const [, , webViewUaProbe] = appProbes;
+
   const osSection = {
     id: 'os',
     title: 'Android OS & Accessibility',
     group: 'system_security',
     rows: [
-      makeRow('OS name', displayValue(Device.osName || Platform.OS)),
-      makeRow('OS version', displayValue(Device.osVersion)),
-      makeRow('Platform API level', Platform.OS === 'android' ? displayValue(Device.platformApiLevel) : notAvailable('Android only')),
-      makeRow('OS build ID (Display)', displayValue(Device.osBuildId)),
-      makeRow('Internal build ID', displayValue(Device.osInternalBuildId)),
-      makeRow('Build fingerprint', displayValue(Device.osBuildFingerprint)),
-      makeRow('System uptime', formatDurationMs(uptimeMs)),
-      makeRow('Security patch level', devBuildOrValue(nativeAvailable, nativeIdentity.securityPatch)),
-      makeRow('Build type & tags', devBuildOrValue(nativeAvailable, nativeIdentity.buildType && nativeIdentity.buildTags ? `${nativeIdentity.buildType} / ${nativeIdentity.buildTags}` : null)),
-      makeRow('Kernel release', devBuildOrValue(nativeAvailable, nativeIdentity.kernelRelease)),
-      makeRow('Kernel architecture', devBuildOrValue(nativeAvailable, nativeIdentity.kernelMachine)),
-      makeRow('Java / ART VM version', devBuildOrValue(nativeAvailable, nativeIdentity.javaVmVersion)),
-      makeRow('Screen reader (TalkBack)', displayValue(a11yReader)),
-      makeRow('Accessibility service active', displayValue(a11yService)),
-      makeRow('Reduce motion', displayValue(a11yMotion)),
-      makeRow('High text contrast', displayValue(a11yContrast)),
-      makeRow('Invert colors', displayValue(a11yInvert)),
-      makeRow('Grayscale display', displayValue(a11yGray)),
-      makeRow('Accessibility timeout', typeof a11yTimeout === 'number' ? `${a11yTimeout} ms` : NOT_AVAILABLE),
-      makeRow('WebView user agent', displayValue(webViewUa)),
+      rowFromValue('OS name', Device.osName || Platform.OS),
+      rowFromValue('OS version', Device.osVersion),
+      Platform.OS === 'android'
+        ? rowFromValue('Platform API level', Device.platformApiLevel)
+        : createReportRow('Platform API level', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      rowFromValue('OS build ID (Display)', Device.osBuildId),
+      rowFromValue('Internal build ID', Device.osInternalBuildId),
+      rowFromValue('Build fingerprint', Device.osBuildFingerprint),
+      rowFromProbe('System uptime', uptimeProbe, formatDurationMs),
+      resolveNativeField('Security patch level', nativeRes, nativeIdentity, 'securityPatch'),
+      resolveNativeField('Build type & tags', nativeRes, nativeIdentity, 'buildTypeAndTags'),
+      resolveNativeField('Build codename & incremental', nativeRes, nativeIdentity, 'codename', (c) => {
+        const inc = getAvailableFieldValue(nativeIdentity, 'incremental');
+        return inc ? `${c} (${inc})` : c;
+      }),
+      resolveNativeField('Kernel release', nativeRes, nativeIdentity, 'kernelRelease'),
+      resolveNativeField('Kernel architecture', nativeRes, nativeIdentity, 'kernelMachine'),
+      resolveNativeField('Kernel build string', nativeRes, nativeIdentity, 'kernelVersion'),
+      resolveNativeField('Java / ART VM version', nativeRes, nativeIdentity, 'javaVmVersion'),
+      rowFromProbe('Screen reader (TalkBack)', a11yReader),
+      Platform.OS === 'android'
+        ? rowFromProbe('Accessibility service active', a11yService)
+        : createReportRow('Accessibility service active', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      rowFromProbe('Reduce motion', a11yMotion),
+      Platform.OS === 'android'
+        ? rowFromProbe('High text contrast', a11yContrast)
+        : createReportRow('High text contrast', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      rowFromProbe('Invert colors', a11yInvert),
+      rowFromProbe('Grayscale display', a11yGray),
+      Platform.OS === 'android'
+        ? rowFromProbe('Accessibility timeout', a11yTimeout, (ms) =>
+            typeof ms === 'number' && Number.isFinite(ms) ? `${ms} ms` : NOT_AVAILABLE
+          )
+        : createReportRow('Accessibility timeout', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      rowFromProbe('WebView user agent', webViewUaProbe),
     ],
   };
 
   // 13. Application Information
-  const [lastUpdateDate, installReferrer] = appExtras;
+  const [lastUpdateProbe, installReferrerProbe] = appProbes;
   const nativeApp = nativeData.application || {};
+
   const appSection = {
     id: 'application',
     title: 'Application',
     group: 'system_security',
     rows: [
-      makeRow('Execution environment', formatExecutionEnvironment(Constants.executionEnvironment, inExpoGo)),
-      makeRow('Expo Go version', Constants.expoVersion ? displayValue(Constants.expoVersion) : notAvailable('Not running in Expo Go')),
-      makeRow('Debug mode (__DEV__)', displayValue(Constants.debugMode)),
-      makeRow('App name', displayValue(Application.applicationName)),
-      makeRow('Application ID (Package)', inExpoGo && Application.applicationId ? `${Application.applicationId} (Expo Go host)` : displayValue(Application.applicationId)),
-      makeRow('App version', displayValue(Application.nativeApplicationVersion)),
-      makeRow('Build version', displayValue(Application.nativeBuildVersion)),
-      makeRow('Android ID (SSAID)', Platform.OS === 'android' ? await safeRead('Android ID', () => Application.getAndroidId()) : notAvailable('Android only')),
-      makeRow('Installation time', await safeRead('Installation time', () => Application.getInstallationTimeAsync(), formatTimestamp)),
-      makeRow('Last update time', formatTimestamp(lastUpdateDate)),
-      makeRow('Play install referrer', installReferrer ? displayValue(installReferrer) : notAvailable('Play Store unavailable')),
-      makeRow('Target SDK version', devBuildOrValue(nativeAvailable, nativeApp.targetSdkVersion)),
-      makeRow('Min SDK version', devBuildOrValue(nativeAvailable, nativeApp.minSdkVersion)),
-      makeRow('Installer package', devBuildOrValue(nativeAvailable, nativeApp.installerPackage)),
-      makeRow('Signing cert SHA-256', devBuildOrValue(nativeAvailable, nativeApp.signingCertSha256)),
+      rowAvailable('Execution environment', formatExecutionEnvironment(Constants.executionEnvironment, inExpoGo)),
+      Constants.expoVersion
+        ? rowAvailable('Expo Go version', String(Constants.expoVersion))
+        : rowAvailable('Expo Go version', 'Not applicable (Standalone / Dev Build)'),
+      rowFromValue('Debug mode (__DEV__)', Constants.debugMode),
+      rowFromValue('App name', Application.applicationName),
+      rowFromValue(
+        'Application ID (Package)',
+        inExpoGo && Application.applicationId
+          ? `${Application.applicationId} (Expo Go host)`
+          : Application.applicationId
+      ),
+      rowFromValue('App version', Application.nativeApplicationVersion),
+      rowFromValue('Build version', Application.nativeBuildVersion),
+      Platform.OS === 'android'
+        ? rowFromProbe('Android ID (SSAID)', androidIdProbe)
+        : createReportRow('Android ID (SSAID)', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      rowFromProbe('Installation time', installTimeProbe, formatTimestamp),
+      rowFromProbe('Last update time', lastUpdateProbe, formatTimestamp),
+      Platform.OS === 'android'
+        ? installReferrerProbe.ok
+          ? installReferrerProbe.value
+            ? rowAvailable('Play install referrer', String(installReferrerProbe.value))
+            : rowAvailable('Play install referrer', 'None (Direct / non-Play install)')
+          : createReportRow('Play install referrer', REPORT_STATUSES.OEM_RESTRICTED, 'Play Store referrer unavailable')
+        : createReportRow('Play install referrer', REPORT_STATUSES.UNSUPPORTED_API, 'Android only'),
+      resolveNativeField('Target SDK version', nativeRes, nativeApp, 'targetSdkVersion'),
+      resolveNativeField('Min SDK version', nativeRes, nativeApp, 'minSdkVersion'),
+      resolveNativeField('Installer package', nativeRes, nativeApp, 'installerPackage'),
+      resolveNativeField('Signing cert SHA-256', nativeRes, nativeApp, 'signingCertSha256'),
+      resolveNativeField('Safe mode boot', nativeRes, nativeApp, 'isSafeModeBoot'),
     ],
   };
 
   // 14. Location & Environment
+  const locProviders = locationProvidersProbe.ok ? locationProvidersProbe.value : null;
   const locationSection = {
     id: 'location',
     title: 'Location & Environment',
     group: 'connectivity',
     rows: [
-      makeRow('Location services enabled', displayValue(locationProviders?.locationServicesEnabled)),
-      makeRow('GPS provider available', displayValue(locationProviders?.gpsAvailable)),
-      makeRow('Network location provider', displayValue(locationProviders?.networkAvailable)),
-      makeRow('Passive location provider', displayValue(locationProviders?.passiveAvailable)),
-      makeRow('Background location mode', displayValue(locationProviders?.backgroundModeEnabled)),
-      makeRow('Ambient light (live)', 'Use Live Sensors panel below'),
-      makeRow('Barometric pressure (live)', 'Use Live Sensors panel below'),
+      locationProvidersProbe.ok
+        ? rowFromValue('Location services enabled', locProviders?.locationServicesEnabled)
+        : createReportRow('Location services enabled', REPORT_STATUSES.COLLECTION_FAILED, locationProvidersProbe.error),
+      locationProvidersProbe.ok
+        ? rowFromValue('GPS provider available', locProviders?.gpsAvailable)
+        : createReportRow('GPS provider available', REPORT_STATUSES.COLLECTION_FAILED, locationProvidersProbe.error),
+      locationProvidersProbe.ok
+        ? rowFromValue('Network location provider', locProviders?.networkAvailable)
+        : createReportRow('Network location provider', REPORT_STATUSES.COLLECTION_FAILED, locationProvidersProbe.error),
+      locationProvidersProbe.ok
+        ? rowFromValue('Passive location provider', locProviders?.passiveAvailable)
+        : createReportRow('Passive location provider', REPORT_STATUSES.COLLECTION_FAILED, locationProvidersProbe.error),
+      locationProvidersProbe.ok
+        ? rowFromValue('Background location mode', locProviders?.backgroundModeEnabled)
+        : createReportRow('Background location mode', REPORT_STATUSES.COLLECTION_FAILED, locationProvidersProbe.error),
+      createReportRow(
+        'Live GPS & compass fix',
+        REPORT_STATUSES.NOT_TESTED,
+        'Tap Check GPS & Heading below to run an active fix'
+      ),
+      lightProbe.ok && lightProbe.value === false
+        ? createReportRow('Ambient light (live)', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No ambient light sensor')
+        : createReportRow(
+            'Ambient light (live)',
+            REPORT_STATUSES.NOT_TESTED,
+            'Use Live Sensor Stream panel to sample in lux'
+          ),
+      baroProbe.ok && baroProbe.value === false
+        ? createReportRow('Barometric pressure (live)', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No barometer sensor')
+        : createReportRow(
+            'Barometric pressure (live)',
+            REPORT_STATUSES.NOT_TESTED,
+            'Use Live Sensor Stream panel to sample in hPa'
+          ),
     ],
   };
 
   // 15. Audio & Multimedia
   const nativeMedia = nativeData.multimedia || {};
+  const audioMissingOut = missingFeature('android.hardware.audio.output');
+  const audioMissingMic = missingFeature('android.hardware.microphone');
+
   const audioSection = {
     id: 'audio',
     title: 'Audio & Multimedia',
     group: 'sensors_media',
     rows: [
-      makeRow('Audio output hardware', displayValue(hasFeature('android.hardware.audio.output'))),
-      makeRow('Low-latency audio', displayValue(hasFeature('android.hardware.audio.low_latency'))),
-      makeRow('Pro audio feature', displayValue(hasFeature('android.hardware.audio.pro'))),
-      makeRow('Microphone hardware', displayValue(hasFeature('android.hardware.microphone'))),
-      makeRow('Audio output devices', devBuildOrValue(nativeAvailable, nativeMedia.audioOutputs)),
-      makeRow('Audio input devices', devBuildOrValue(nativeAvailable, nativeMedia.audioInputs)),
-      makeRow('Ringer mode', devBuildOrValue(nativeAvailable, nativeMedia.ringerMode)),
-      makeRow(
-        'Media stream volume',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeMedia.mediaVolumePercent === 'number' ? `${nativeMedia.mediaVolumePercent}%` : null
-        )
+      rowFromValue('Audio output hardware', hasFeature('android.hardware.audio.output')),
+      rowFromValue('Low-latency audio', hasFeature('android.hardware.audio.low_latency')),
+      rowFromValue('Pro audio feature', hasFeature('android.hardware.audio.pro')),
+      rowFromValue('Microphone hardware', hasFeature('android.hardware.microphone')),
+      resolveNativeField(
+        'Audio output devices',
+        nativeRes,
+        nativeMedia,
+        'audioOutputs',
+        (list) => (Array.isArray(list) ? (list.length > 0 ? list.join(', ') : 'None detected') : NOT_AVAILABLE),
+        {
+          expoGoResolve: () =>
+            audioMissingOut
+              ? createReportRow(
+                  'Audio output devices',
+                  REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+                  'No audio output hardware declared'
+                )
+              : null,
+        }
       ),
-      makeRow(
-        'Hardware media codecs',
-        devBuildOrValue(
-          nativeAvailable,
-          typeof nativeMedia.hardwareDecoderCount === 'number'
-            ? `${nativeMedia.hardwareDecoderCount} decoders / ${nativeMedia.hardwareEncoderCount} encoders (${(nativeMedia.hardwareVideoCodecs || []).join(', ')})`
-            : null
-        )
+      resolveNativeField(
+        'Audio input devices',
+        nativeRes,
+        nativeMedia,
+        'audioInputs',
+        (list) => (Array.isArray(list) ? (list.length > 0 ? list.join(', ') : 'None detected') : NOT_AVAILABLE),
+        {
+          expoGoResolve: () =>
+            audioMissingMic
+              ? createReportRow(
+                  'Audio input devices',
+                  REPORT_STATUSES.UNSUPPORTED_HARDWARE,
+                  'No microphone hardware declared'
+                )
+              : null,
+        }
       ),
-      makeRow('Widevine DRM security level', devBuildOrValue(nativeAvailable, nativeMedia.widevineSecurityLevel)),
-      makeRow('Widevine DRM version', devBuildOrValue(nativeAvailable, nativeMedia.widevineVersion)),
+      resolveNativeField('Ringer mode', nativeRes, nativeMedia, 'ringerMode'),
+      resolveNativeField('Media stream volume', nativeRes, nativeMedia, 'mediaVolumePercent', (v) =>
+        typeof v === 'number' && Number.isFinite(v) ? `${v}%` : NOT_AVAILABLE
+      ),
+      resolveNativeField('Audio HAL output timing', nativeRes, nativeMedia, 'audioOutputTiming'),
+      resolveNativeField('Hardware media codecs', nativeRes, nativeMedia, 'codecs', (c) => {
+        if (!c || typeof c !== 'object') return NOT_AVAILABLE;
+        return `${c.hardwareDecoderCount} decoders / ${c.hardwareEncoderCount} encoders (${(
+          c.hardwareVideoCodecs || []
+        ).join(', ')})`;
+      }),
+      resolveNativeField('Widevine DRM security level', nativeRes, nativeMedia, 'widevineSecurityLevel'),
+      resolveNativeField('Widevine DRM vendor', nativeRes, nativeMedia, 'widevineVendor'),
+      resolveNativeField('Widevine DRM version', nativeRes, nativeMedia, 'widevineVersion'),
     ],
   };
 
   // 16. Security & Device Integrity
-  const [bioHasHw, bioTypes, bioEnrolled, bioSecLevel] = biometricsInfo;
+  const [bioHasHwProbe, bioTypesProbe, bioEnrolledProbe, bioSecLevelProbe] = biometricProbes;
   const nativeSec = nativeData.security || {};
+  const bioTypes = bioTypesProbe.ok ? bioTypesProbe.value : [];
+  const bioSecLevel = bioSecLevelProbe.ok ? bioSecLevelProbe.value : null;
+
   const securitySection = {
     id: 'security',
     title: 'Security & Integrity',
     group: 'system_security',
     rows: [
-      makeRow('Biometric hardware present', displayValue(bioHasHw)),
-      makeRow('Supported biometric types', formatAuthTypes(bioTypes)),
-      makeRow('Biometrics enrolled', displayValue(bioEnrolled)),
-      makeRow('Enrolled security level', formatSecurityLevel(bioSecLevel)),
-      makeRow('StrongBox HSM keystore', nativeAvailable ? displayValue(nativeSec.hasStrongBoxKeystore) : displayValue(hasFeature('android.hardware.strongbox_keystore'))),
-      makeRow('Verified boot feature', displayValue(hasFeature('android.software.verified_boot'))),
-      makeRow('File-based encryption flag', displayValue(hasFeature('android.software.file_based_encryption'))),
-      makeRow('Secure lock screen (Keyguard)', devBuildOrValue(nativeAvailable, nativeSec.isDeviceSecure)),
-      makeRow('Storage encryption status', devBuildOrValue(nativeAvailable, nativeSec.storageEncryptionStatus)),
-      makeRow(
-        'Root check (Experimental heuristic)',
-        isRootedHeuristic === null ? NOT_AVAILABLE : `${isRootedHeuristic ? 'Yes' : 'No'} (Heuristic)`
-      ),
+      rowFromProbe('Biometric hardware present', bioHasHwProbe),
+      !bioTypesProbe.ok
+        ? createReportRow('Supported biometric types', REPORT_STATUSES.COLLECTION_FAILED, bioTypesProbe.error)
+        : bioHasHwProbe.ok && bioHasHwProbe.value === false
+          ? createReportRow('Supported biometric types', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No biometric sensors')
+          : Array.isArray(bioTypes) && bioTypes.length > 0
+            ? rowAvailable('Supported biometric types', formatAuthTypes(bioTypes))
+            : createReportRow('Supported biometric types', REPORT_STATUSES.UNSUPPORTED_HARDWARE, 'No biometric sensors detected'),
+      rowFromProbe('Biometrics enrolled', bioEnrolledProbe),
+      rowFromProbe('Enrolled security level', bioSecLevelProbe, formatSecurityLevel),
+      nativeAvailable
+        ? resolveNativeField('StrongBox HSM keystore', nativeRes, nativeSec, 'hasStrongBoxKeystore')
+        : rowFromValue('StrongBox HSM keystore', hasFeature('android.hardware.strongbox_keystore')),
+      rowFromValue('Verified boot feature', hasFeature('android.software.verified_boot')),
+      rowFromValue('File-based encryption flag', hasFeature('android.software.file_based_encryption')),
+      resolveNativeField('Secure lock screen (Keyguard)', nativeRes, nativeSec, 'isDeviceSecure', displayValue, {
+        expoGoResolve: () => {
+          if (!bioSecLevelProbe.ok) {
+            return createReportRow('Secure lock screen (Keyguard)', REPORT_STATUSES.COLLECTION_FAILED, bioSecLevelProbe.error);
+          }
+          if (typeof bioSecLevel === 'number') {
+            const secured = bioSecLevel >= LocalAuthentication.SecurityLevel.SECRET;
+            return rowAvailable('Secure lock screen (Keyguard)', secured ? 'Yes' : 'No');
+          }
+          return null;
+        },
+      }),
+      resolveNativeField('Lock screen currently locked', nativeRes, nativeSec, 'isKeyguardLocked'),
+      resolveNativeField('Storage encryption status', nativeRes, nativeSec, 'storageEncryptionStatus'),
+      !rootedProbe.ok
+        ? createReportRow('Root check (Experimental heuristic)', REPORT_STATUSES.COLLECTION_FAILED, rootedProbe.error)
+        : rowAvailable(
+            'Root check (Experimental heuristic)',
+            `${rootedProbe.value ? 'Yes' : 'No'} (Heuristic)`
+          ),
     ],
   };
 
   // 17. Permissions
-  const [bgLocPerm, motionPerm, micPerm, writeSettingsPerm] = permissionsExtra;
+  const [bgLocProbe, motionPermProbe, micProbe, writeSettingsProbe] = permissionProbes;
+  const buildBtPermissionRow = () => {
+    if (Platform.OS !== 'android') {
+      return createReportRow('Bluetooth (Nearby Devices)', REPORT_STATUSES.UNSUPPORTED_API, 'Android only');
+    }
+    if (Platform.Version < 31) {
+      return createReportRow(
+        'Bluetooth (Nearby Devices)',
+        REPORT_STATUSES.UNSUPPORTED_API,
+        'BLUETOOTH_CONNECT added in Android 12 (API 31)'
+      );
+    }
+    if (inExpoGo) {
+      return createReportRow(
+        'Bluetooth (Nearby Devices)',
+        REPORT_STATUSES.REQUIRES_DEV_BUILD,
+        'Expo Go does not declare BLUETOOTH_CONNECT'
+      );
+    }
+    if (!btPermProbe.ok) {
+      return createReportRow('Bluetooth (Nearby Devices)', REPORT_STATUSES.COLLECTION_FAILED, btPermProbe.error);
+    }
+    return rowAvailable('Bluetooth (Nearby Devices)', btPermProbe.value ? 'Granted' : 'Not Requested / Denied');
+  };
+
   const permissionsSection = {
     id: 'permissions',
     title: 'Permissions',
     group: 'system_security',
     rows: [
-      makeRow('Camera', await safeRead('Camera perm', () => Camera.getCameraPermissionsAsync(), formatPermissionResponse)),
-      makeRow('Location (Foreground)', formatPermissionResponse(locationPerm)),
-      makeRow('Location (Background)', formatPermissionResponse(bgLocPerm)),
-      makeRow('Phone state (Cellular)', formatPermissionResponse(cellularPerm)),
-      makeRow('Microphone (Audio)', formatPermissionResponse(micPerm)),
-      makeRow('Motion activity', formatPermissionResponse(motionPerm)),
-      makeRow('Modify system brightness', formatPermissionResponse(writeSettingsPerm)),
+      rowFromProbe('Camera', cameraPermProbe, formatPermissionResponse),
+      rowFromProbe('Location (Foreground)', locationPermProbe, formatPermissionResponse),
+      rowFromProbe('Location (Background)', bgLocProbe, formatPermissionResponse),
+      rowFromProbe('Phone state (Cellular)', cellularPermProbe, formatPermissionResponse),
+      rowFromProbe('Microphone (Audio)', micProbe, formatPermissionResponse),
+      rowFromProbe('Motion activity', motionPermProbe, formatPermissionResponse),
+      rowFromProbe('Modify system brightness', writeSettingsProbe, formatPermissionResponse),
+      buildBtPermissionRow(),
       ...mediaPermissionRows,
     ],
   };
@@ -1072,25 +1866,46 @@ export async function createDeviceReport() {
     title: 'Locale & Timezone',
     group: 'core',
     rows: [
-      makeRow('Device locale', displayValue(primaryLocale.languageTag || Intl.DateTimeFormat().resolvedOptions().locale)),
-      makeRow('Region code', displayValue(primaryLocale.regionCode)),
-      makeRow('Language script', displayValue(primaryLocale.languageScriptCode)),
-      makeRow(
-        'Currency',
-        primaryLocale.currencyCode
-          ? `${primaryLocale.currencyCode}${primaryLocale.currencySymbol ? ` (${primaryLocale.currencySymbol})` : ''}`
-          : NOT_AVAILABLE
-      ),
-      makeRow('Measurement system', displayValue(primaryLocale.measurementSystem)),
-      makeRow('Temperature unit', displayValue(primaryLocale.temperatureUnit)),
-      makeRow('Text direction', displayValue(primaryLocale.textDirection?.toUpperCase())),
-      makeRow('Calendar system', displayValue(primaryCalendar.calendar || Intl.DateTimeFormat().resolvedOptions().calendar)),
-      makeRow('24-hour clock', displayValue(primaryCalendar.uses24hourClock)),
-      makeRow('First day of week', formatWeekday(primaryCalendar.firstWeekday)),
-      makeRow('Device timezone', displayValue(primaryCalendar.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone)),
-      makeRow('UTC offset', formatUtcOffset(now)),
+      rowFromValue('Device locale', primaryLocale.languageTag || Intl.DateTimeFormat().resolvedOptions().locale),
+      rowFromValue('Region code', primaryLocale.regionCode),
+      rowFromValue('Language script', primaryLocale.languageScriptCode),
+      primaryLocale.currencyCode
+        ? rowAvailable(
+            'Currency',
+            `${primaryLocale.currencyCode}${primaryLocale.currencySymbol ? ` (${primaryLocale.currencySymbol})` : ''}`
+          )
+        : createReportRow('Currency', REPORT_STATUSES.OEM_RESTRICTED, 'Currency not specified by locale'),
+      rowFromValue('Measurement system', primaryLocale.measurementSystem),
+      rowFromValue('Temperature unit', primaryLocale.temperatureUnit),
+      rowFromValue('Text direction', primaryLocale.textDirection?.toUpperCase()),
+      rowFromValue('Calendar system', primaryCalendar.calendar || Intl.DateTimeFormat().resolvedOptions().calendar),
+      rowFromValue('24-hour clock', primaryCalendar.uses24hourClock),
+      rowFromValue('First day of week', primaryCalendar.firstWeekday, formatWeekday),
+      rowFromValue('Device timezone', primaryCalendar.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone),
+      rowAvailable('UTC offset', formatUtcOffset(now)),
     ],
   };
+
+  const sections = [
+    deviceSection,
+    hardwareSection,
+    cpuSection,
+    memorySection,
+    storageSection,
+    batterySection,
+    displaySection,
+    networkSection,
+    cellularSection,
+    sensorsSection,
+    cameraSection,
+    osSection,
+    appSection,
+    locationSection,
+    audioSection,
+    securitySection,
+    permissionsSection,
+    localeSection,
+  ];
 
   const batteryRatio =
     typeof rawBatteryLevel === 'number' &&
@@ -1104,46 +1919,25 @@ export async function createDeviceReport() {
     ? Math.min(1, Math.max(0, usedDiskBytes / rawTotalDisk))
     : null;
 
+  const nativeSensorTotal = getAvailableFieldValue(nativeSensors, 'totalCount');
+  const sensorCountMetric = nativeAvailable
+    ? typeof nativeSensorTotal === 'number'
+      ? nativeSensorTotal
+      : null
+    : sensorProbes.filter((p) => p.ok && p.value === true).length;
+
   return {
     generatedAt: now.toISOString(),
-    runtimeMode: nativeAvailable ? 'native' : inExpoGo ? 'expo-go' : 'standalone',
+    runtimeMode: nativeAvailable || hwIdRes.available ? 'native' : inExpoGo ? 'expo-go' : 'standalone',
+    statusCounts: countReportStatuses(sections),
     metrics: {
       batteryRatio,
       storageUsedRatio,
-      networkType: formatNetworkType(networkState?.type ?? netInfoState?.type),
+      networkType: formatNetworkType(effectiveType),
       gpuRenderer: gpuInfo?.renderer || null,
-      sensorCount: nativeAvailable
-        ? nativeSensors.totalCount ?? null
-        : sensorAvailability.filter(Boolean).length,
-      biometricsSummary: formatAuthTypes(bioTypes),
+      sensorCount: sensorCountMetric,
+      biometricsSummary: formatAuthTypes(bioTypes) || 'None',
     },
-    sections: [
-      deviceSection,
-      hardwareSection,
-      cpuSection,
-      memorySection,
-      storageSection,
-      batterySection,
-      displaySection,
-      networkSection,
-      cellularSection,
-      sensorsSection,
-      cameraSection,
-      osSection,
-      appSection,
-      locationSection,
-      audioSection,
-      securitySection,
-      permissionsSection,
-      localeSection,
-    ],
+    sections,
   };
-}
-
-function safeSync(fn, fallback) {
-  try {
-    return fn();
-  } catch {
-    return fallback;
-  }
 }

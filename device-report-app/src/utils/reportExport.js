@@ -1,8 +1,25 @@
 import { Platform } from 'react-native';
-import { Directory, File, FileMode, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
-import { formatFileTimestamp, formatTimestamp, getErrorMessage } from './formatters';
+import { DIAGNO_LOGO_DATA_URI } from '../assets/logoDataUri';
+import {
+  REPORT_STATUSES,
+  countReportStatuses,
+  formatDataSize,
+  formatFileTimestamp,
+  formatTimestamp,
+  getErrorMessage,
+  normalizeReportStatus,
+} from './formatters';
+import {
+  formatAppClassification,
+  formatInstallerName,
+  formatIntelligenceStatusLabel,
+  formatIntelligenceValue,
+  formatScreenDuration,
+  sanitizeAppRecordForExport,
+} from './intelligenceSchema';
 
 const EXPORT_FOLDER = 'exports';
 const FILE_PREFIX = 'Diagno-Report-';
@@ -29,14 +46,294 @@ function formatRuntimeModeLabel(runtimeMode) {
   return null;
 }
 
+function getHtmlStatusClass(status) {
+  switch (status) {
+    case REPORT_STATUSES.AVAILABLE:
+      return 'badge-available';
+    case REPORT_STATUSES.REQUIRES_DEV_BUILD:
+      return 'badge-dev';
+    case REPORT_STATUSES.PERMISSION_REQUIRED:
+      return 'badge-perm';
+    case REPORT_STATUSES.RESTRICTED_BY_ANDROID:
+      return 'badge-restricted';
+    case REPORT_STATUSES.COLLECTION_FAILED:
+      return 'badge-failed';
+    case REPORT_STATUSES.NOT_TESTED:
+      return 'badge-untested';
+    default:
+      return 'badge-muted';
+  }
+}
+
+function formatHtmlMetaLine(row) {
+  const parts = [];
+  if (row?.source) {
+    parts.push(`Collection source: ${row.source}`);
+  }
+  if (typeof row?.apiLevel === 'number') {
+    parts.push(`Android API level: ${row.apiLevel}`);
+  }
+  if (row?.androidProperty) {
+    parts.push(
+      typeof row?.minApiLevel === 'number'
+        ? `${row.androidProperty} (API ${row.minApiLevel}+)`
+        : row.androidProperty
+    );
+  }
+  return parts.length > 0 ? parts.join(' · ') : '';
+}
+
+function renderHtmlValueCell(row) {
+  const status = normalizeReportStatus(row?.status || REPORT_STATUSES.AVAILABLE);
+  const metaLine = formatHtmlMetaLine(row);
+  const hasRichMeta = Boolean(metaLine || row?.statusCode);
+
+  if (status === REPORT_STATUSES.AVAILABLE && !hasRichMeta) {
+    return escapeHtml(row.value);
+  }
+
+  const badgeLabel = row?.statusCode ? `${status} (${row.statusCode})` : status;
+  const badge = `<span class="status-badge ${getHtmlStatusClass(status)}">${escapeHtml(badgeLabel)}</span>`;
+  const valueMarkup =
+    status === REPORT_STATUSES.AVAILABLE
+      ? `<div class="value-primary">${escapeHtml(row.value)}</div>`
+      : '';
+  const detailMarkup =
+    status !== REPORT_STATUSES.AVAILABLE && row?.detail
+      ? `<div class="status-detail">${escapeHtml(row.detail)}</div>`
+      : '';
+  const metaMarkup = metaLine
+    ? `<div class="status-meta">${escapeHtml(metaLine)}</div>`
+    : '';
+  return `${valueMarkup}${badge}${detailMarkup}${metaMarkup}`;
+}
+
+function renderMetricSummaryRow(label, metric, customFormatter = null) {
+  const valText = formatIntelligenceValue(metric, customFormatter);
+  const statusLabel = formatIntelligenceStatusLabel(metric?.status);
+  const badgeCls =
+    metric?.status === 'available'
+      ? 'badge-available'
+      : metric?.status === 'partial_data'
+        ? 'badge-perm'
+        : metric?.status === 'restricted_by_android'
+          ? 'badge-restricted'
+          : 'badge-muted';
+  return `
+    <tr>
+      <th>${escapeHtml(label)}</th>
+      <td>
+        ${metric?.value !== null && metric?.value !== undefined ? `<div class="value-primary">${escapeHtml(valText)}</div>` : ''}
+        <span class="status-badge ${badgeCls}">${escapeHtml(`${statusLabel} (${metric?.status || 'unavailable'})`)}</span>
+        ${metric?.detail ? `<div class="status-detail">${escapeHtml(metric.detail)}</div>` : ''}
+        <div class="status-meta">${escapeHtml([
+          metric?.source ? `Source: ${metric.source}` : null,
+          metric?.collectionMethod ? `Method: ${metric.collectionMethod}` : null,
+        ].filter(Boolean).join(' · '))}</div>
+      </td>
+    </tr>`;
+}
+
+function sanitizeIntelligenceForExport(intelligence) {
+  if (!intelligence || typeof intelligence !== 'object') {
+    return undefined;
+  }
+
+  const out = {};
+
+  if (intelligence.appInventory) {
+    const inv = intelligence.appInventory;
+    out.appInventory = {
+      status: inv.status,
+      timestamp: inv.timestamp,
+      source: inv.source,
+      hasQueryAllPackages: Boolean(inv.hasQueryAllPackages),
+      coverageStatus: inv.coverageStatus,
+      coverageLabel: inv.coverageLabel,
+      permissionRequirement: inv.permissionRequirement,
+      collectionMethod: inv.collectionMethod,
+      ...(inv.detail ? { detail: inv.detail } : {}),
+      metrics: inv.metrics || {},
+      apps: (Array.isArray(inv.apps) ? inv.apps : [])
+        .map(sanitizeAppRecordForExport)
+        .filter(Boolean),
+    };
+  }
+
+  if (intelligence.screenTime) {
+    const st = intelligence.screenTime;
+    out.screenTime = {
+      status: st.status,
+      granted: Boolean(st.granted),
+      timestamp: st.timestamp,
+      range: st.range || null,
+      eventRetentionLimited: Boolean(st.eventRetentionLimited),
+      ...(st.detail ? { detail: st.detail } : {}),
+      metrics: st.metrics || {},
+      dailyTotals: Array.isArray(st.dailyTotals) ? st.dailyTotals : [],
+      weeklyTrend: st.weeklyTrend || null,
+      apps: (Array.isArray(st.apps) ? st.apps : []).map(({ iconUri: _omitted, ...rest }) => rest),
+    };
+  }
+
+  if (intelligence.batteryAnalytics) {
+    const bat = intelligence.batteryAnalytics;
+    out.batteryAnalytics = {
+      status: bat.status,
+      timestamp: bat.timestamp,
+      ...(bat.detail ? { detail: bat.detail } : {}),
+      metrics: bat.metrics || {},
+      historyStats: bat.historyStats || null,
+      history: Array.isArray(bat.history) ? bat.history.slice(-30) : [],
+      perAppLimitation: bat.perAppLimitation,
+      ...(bat.contextualUsage ? { contextualUsage: bat.contextualUsage } : {}),
+    };
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function renderIntelligenceHtml(intelligence) {
+  const clean = sanitizeIntelligenceForExport(intelligence);
+  if (!clean) {
+    return '';
+  }
+
+  const blocks = [];
+
+  if (clean.appInventory) {
+    const inv = clean.appInventory;
+    const apps = inv.apps || [];
+    const maxPdfApps = 120;
+    const appRows = apps.slice(0, maxPdfApps)
+      .map(
+        (app) => `
+          <tr>
+            <td><strong>${escapeHtml(app.appName || app.packageName)}</strong><div class="status-meta">${escapeHtml(app.packageName)}</div></td>
+            <td>${escapeHtml(formatAppClassification(app))}</td>
+            <td>${escapeHtml(app.versionName || 'N/A')}${typeof app.versionCode === 'number' ? ` (${escapeHtml(app.versionCode)})` : ''}</td>
+            <td>${app.targetSdkVersion ? `API ${escapeHtml(app.targetSdkVersion)}` : 'N/A'} / ${app.enabled ? 'Enabled' : 'Disabled'}</td>
+            <td>${typeof app.apkSizeBytes === 'number' ? escapeHtml(formatDataSize(app.apkSizeBytes)) : 'Unavailable'}</td>
+            <td>${escapeHtml(formatInstallerName(app.installingPackage))}<div class="status-meta">Perms: ${escapeHtml(app.requestedPermissionsCount ?? 0)} req${typeof app.grantedPermissionsCount === 'number' ? ` / ${escapeHtml(app.grantedPermissionsCount)} granted` : ''}</div></td>
+          </tr>`
+      )
+      .join('');
+
+    blocks.push(`
+      <section class="section">
+        <h2>Installed Application Inventory</h2>
+        <table>
+          <tbody>
+            <tr><th>Inventory Coverage</th><td><strong>${escapeHtml(formatIntelligenceStatusLabel(inv.coverageStatus))}</strong><div class="status-detail">${escapeHtml(inv.coverageLabel || inv.detail || '')}</div><div class="status-meta">${escapeHtml(inv.permissionRequirement || '')} · ${escapeHtml(inv.collectionMethod || '')}</div></td></tr>
+            ${renderMetricSummaryRow('Visible applications', inv.metrics?.visibleCount, (v) => String(v))}
+            ${renderMetricSummaryRow('User applications', inv.metrics?.userCount, (v) => String(v))}
+            ${renderMetricSummaryRow('System applications', inv.metrics?.systemCount, (v) => String(v))}
+            ${renderMetricSummaryRow('Enabled / Disabled', inv.metrics?.enabledCount, (v) => `${v} enabled / ${inv.metrics?.disabledCount?.value ?? 'N/A'} disabled`)}
+          </tbody>
+        </table>
+        ${
+          apps.length > 0
+            ? `<table style="margin-top:10px;">
+                <thead>
+                  <tr><th>Application</th><th>Type</th><th>Version</th><th>SDK / State</th><th>APK Size</th><th>Installer &amp; Permissions</th></tr>
+                </thead>
+                <tbody>${appRows}</tbody>
+              </table>
+              ${apps.length > maxPdfApps ? `<p class="status-meta">Showing first ${maxPdfApps} of ${apps.length} visible apps in PDF. Export JSON for the complete package inventory.</p>` : ''}`
+            : ''
+        }
+      </section>`);
+  }
+
+  if (clean.screenTime) {
+    const st = clean.screenTime;
+    const topApps = (st.apps || []).slice(0, 30)
+      .map(
+        (app) => `
+          <tr>
+            <td><strong>${escapeHtml(app.appName || app.packageName)}</strong><div class="status-meta">${escapeHtml(app.packageName)}</div></td>
+            <td>${escapeHtml(formatScreenDuration(app.durationMs))}</td>
+            <td>${escapeHtml(app.sessionCount ?? 0)}</td>
+            <td>${escapeHtml(app.lastUsedTime ? formatTimestamp(new Date(app.lastUsedTime).toISOString()) : 'N/A')}</td>
+            <td>${escapeHtml(app.durationSource || '')}</td>
+          </tr>`
+      )
+      .join('');
+
+    blocks.push(`
+      <section class="section">
+        <h2>Screen Time &amp; Application Usage</h2>
+        <table>
+          <tbody>
+            <tr><th>Usage Date Range</th><td>${escapeHtml(st.range?.label || 'N/A')}</td></tr>
+            <tr><th>Usage Access Status</th><td>${st.granted ? 'Granted (PACKAGE_USAGE_STATS)' : escapeHtml(formatIntelligenceStatusLabel(st.status))}${st.detail ? `<div class="status-detail">${escapeHtml(st.detail)}</div>` : ''}</td></tr>
+            ${renderMetricSummaryRow('Total Screen Time', st.metrics?.totalScreenTimeMs, formatScreenDuration)}
+            ${st.granted ? renderMetricSummaryRow('Foreground Sessions (Diagno)', st.metrics?.totalSessions, (v) => String(v)) : ''}
+            ${st.granted ? renderMetricSummaryRow('Android UsageStats Aggregate', st.metrics?.androidUsageStatsTotalMs, formatScreenDuration) : ''}
+          </tbody>
+        </table>
+        ${
+          st.granted && topApps
+            ? `<table style="margin-top:10px;">
+                <thead>
+                  <tr><th>Application</th><th>Foreground Duration</th><th>Sessions</th><th>Last Used</th><th>Attribution</th></tr>
+                </thead>
+                <tbody>${topApps}</tbody>
+              </table>`
+            : ''
+        }
+      </section>`);
+  }
+
+  if (clean.batteryAnalytics) {
+    const bat = clean.batteryAnalytics;
+    const m = bat.metrics || {};
+    const stats = bat.historyStats || {};
+    blocks.push(`
+      <section class="section">
+        <h2>Battery Analytics &amp; Availability</h2>
+        <table>
+          <tbody>
+            ${renderMetricSummaryRow('Battery Level', m.levelPercent)}
+            ${renderMetricSummaryRow('Charge State', m.chargeState)}
+            ${renderMetricSummaryRow('Power Source', m.chargingSource)}
+            ${renderMetricSummaryRow('Temperature', m.temperatureC)}
+            ${renderMetricSummaryRow('Voltage', m.voltageMv)}
+            ${renderMetricSummaryRow('Chemistry', m.technology)}
+            ${renderMetricSummaryRow('Battery Health', m.health)}
+            ${renderMetricSummaryRow('Recorded Samples (Diagno)', { value: stats.sampleCount ?? 0, unit: 'samples', status: 'available', source: 'Diagno Local Storage', collectionMethod: 'On-device snapshots' }, (v) => `${v} samples${typeof stats.levelDeltaPercent === 'number' ? ` (Delta ${stats.levelDeltaPercent > 0 ? '+' : ''}${stats.levelDeltaPercent}%)` : ''}`)}
+            ${renderMetricSummaryRow('Per-App Battery Consumption', m.perAppBatteryConsumption)}
+          </tbody>
+        </table>
+        ${
+          bat.contextualUsage
+            ? `<p class="status-meta" style="margin-top:8px;"><strong>Contextual Usage Note:</strong> ${escapeHtml(bat.contextualUsage.disclaimer)}</p>`
+            : ''
+        }
+      </section>`);
+  }
+
+  return blocks.join('');
+}
+
 /**
  * Generates printable HTML markup from a device report.
- * @param {{ generatedAt: string, runtimeMode?: string, sections: Array<{ title: string, rows: Array<{ label: string, value: string }> }> }} report
+ * @param {{ generatedAt: string, runtimeMode?: string, statusCounts?: Record<string, number>, sections: Array<{ title: string, rows: Array<{ label: string, status?: string, detail?: string, value: string }> }>, applicationIntelligence?: Record<string, unknown> }} report
  * @returns {string}
  */
 export function createReportHtml(report) {
   const generatedLabel = formatTimestamp(report.generatedAt);
   const runtimeLabel = formatRuntimeModeLabel(report.runtimeMode);
+  const statusCounts = report.statusCounts || countReportStatuses(report.sections);
+  const intelligenceHtml = renderIntelligenceHtml(report.applicationIntelligence);
+  const activeCountChips = Object.entries(statusCounts)
+    .filter(([, count]) => count > 0)
+    .map(
+      ([status, count]) =>
+        `<span class="summary-pill ${getHtmlStatusClass(status)}">${escapeHtml(status)}: ${count}</span>`
+    )
+    .join(' ');
+
   const sectionsMarkup = report.sections
     .map(
       (section) => `
@@ -49,7 +346,7 @@ export function createReportHtml(report) {
                   (row) => `
                     <tr>
                       <th>${escapeHtml(row.label)}</th>
-                      <td>${escapeHtml(row.value)}</td>
+                      <td>${renderHtmlValueCell(row)}</td>
                     </tr>`
                 )
                 .join('')}
@@ -84,20 +381,89 @@ export function createReportHtml(report) {
         margin-bottom: 20px;
         padding-bottom: 12px;
       }
+      .header-brand {
+        align-items: center;
+        display: flex;
+        gap: 12px;
+        margin-bottom: 6px;
+      }
+      .header-logo {
+        border-radius: 12px;
+        flex-shrink: 0;
+        height: 54px;
+        width: 54px;
+      }
       h1 {
         color: #0f172a;
         font-size: 24px;
-        margin: 0 0 4px 0;
+        margin: 0 0 2px 0;
       }
       .subtitle {
         color: #1d4ed8;
         font-size: 13px;
         font-weight: 600;
-        margin: 0 0 6px 0;
+        margin: 0;
       }
       .generated {
         color: #475569;
         font-size: 12px;
+      }
+      .summary-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 10px;
+      }
+      .summary-pill,
+      .status-badge {
+        border-radius: 999px;
+        display: inline-block;
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 8px;
+      }
+      .badge-available {
+        background: #dcfce7;
+        color: #166534;
+      }
+      .badge-dev {
+        background: #dbeafe;
+        color: #1e40af;
+      }
+      .badge-perm {
+        background: #fef3c7;
+        color: #92400e;
+      }
+      .badge-restricted {
+        background: #fee2e2;
+        color: #991b1b;
+      }
+      .badge-failed {
+        background: #fecaca;
+        color: #7f1d1d;
+      }
+      .badge-untested {
+        background: #e0f2fe;
+        color: #075985;
+      }
+      .badge-muted {
+        background: #f1f5f9;
+        color: #475569;
+      }
+      .value-primary {
+        color: #0f172a;
+        font-weight: 700;
+        margin-bottom: 4px;
+      }
+      .status-detail {
+        color: #475569;
+        font-size: 11px;
+        margin-top: 3px;
+      }
+      .status-meta {
+        color: #64748b;
+        font-size: 10.5px;
+        margin-top: 3px;
       }
       .section {
         margin-bottom: 18px;
@@ -143,11 +509,18 @@ export function createReportHtml(report) {
   </head>
   <body>
     <header>
-      <h1>Diagno</h1>
-      <p class="subtitle">Device Information &amp; Diagnostics Report</p>
+      <div class="header-brand">
+        <img class="header-logo" src="${DIAGNO_LOGO_DATA_URI}" alt="Diagno Logo" />
+        <div>
+          <h1>Diagno</h1>
+          <p class="subtitle">Device Information &amp; Diagnostics Report</p>
+        </div>
+      </div>
       <div class="generated">Generated: ${escapeHtml(generatedLabel)}${runtimeLabel ? ` · Mode: ${escapeHtml(runtimeLabel)}` : ''} · Categories: ${report.sections.length}</div>
+      <div class="summary-row">${activeCountChips}</div>
     </header>
     ${sectionsMarkup}
+    ${intelligenceHtml}
   </body>
 </html>`;
 }
@@ -173,83 +546,69 @@ function getWritableExportDirectory() {
 
   const exportDir = new Directory(baseDir, EXPORT_FOLDER);
   exportDir.create({ intermediates: true, idempotent: true });
-  if (!exportDir.exists) {
-    throw new Error('Unable to initialize export directory.');
-  }
-
   return exportDir;
 }
 
-function cleanupOldExports(exportDir, extension, activeFilename) {
+function cleanupOldExports(exportDir, extension, keepFilename) {
   try {
-    const entries = exportDir.list();
-    for (const entry of entries) {
+    for (const entry of exportDir.list()) {
       if (
         entry instanceof File &&
+        entry.name !== keepFilename &&
         entry.name.startsWith(FILE_PREFIX) &&
-        entry.name.endsWith(extension) &&
-        entry.name !== activeFilename
+        entry.name.endsWith(extension)
       ) {
         entry.delete();
       }
     }
   } catch (error) {
-    console.warn('Unable to prune old export files.', error);
-  }
-}
-
-function verifyPdfHeader(file) {
-  const handle = file.open(FileMode.ReadOnly);
-  try {
-    const header = handle.readBytesSync(4);
-    if (
-      header.length < 4 ||
-      header[0] !== 0x25 || // %
-      header[1] !== 0x50 || // P
-      header[2] !== 0x44 || // D
-      header[3] !== 0x46 // F
-    ) {
-      throw new Error('Generated PDF file failed integrity verification.');
-    }
-  } finally {
-    handle.close();
+    console.warn('Unable to prune previous export files.', error);
   }
 }
 
 function verifyExportedFile(file, { checkPdfSignature = false } = {}) {
-  if (!file.uri || !file.uri.startsWith('file://')) {
-    throw new Error('Exported file URI is invalid.');
+  const info = file.info();
+  if (!info.exists) {
+    throw new Error('Export verification failed: file was not created.');
   }
 
-  if (!file.exists) {
-    throw new Error('Exported file could not be verified in app storage.');
-  }
-
-  const fileInfo = file.info();
-  if (!fileInfo.exists || typeof fileInfo.size !== 'number' || fileInfo.size <= 0) {
-    throw new Error('Exported file is empty or unreadable.');
+  if (typeof info.size !== 'number' || info.size <= 0) {
+    throw new Error('Export verification failed: generated file is empty.');
   }
 
   if (checkPdfSignature) {
-    verifyPdfHeader(file);
+    const handle = file.open();
+    try {
+      const header = handle.readBytesSync(4);
+      const signature = String.fromCharCode(...header);
+      if (signature !== '%PDF') {
+        throw new Error('Generated PDF failed integrity verification (%PDF header missing).');
+      }
+    } finally {
+      handle.close();
+    }
   }
 
-  return fileInfo.size;
+  return info.size;
 }
 
 function isShareCancellation(error) {
-  if (!error || typeof error !== 'object') {
-    return false;
-  }
-  const name = 'name' in error ? String(error.name) : '';
-  const message = 'message' in error ? String(error.message) : '';
-  return name === 'AbortError' || /cancel(l)?ed/i.test(message);
+  const name = typeof error?.name === 'string' ? error.name.toLowerCase() : '';
+  const code = typeof error?.code === 'string' ? error.code.toLowerCase() : '';
+  const message = getErrorMessage(error).toLowerCase();
+
+  return (
+    name.includes('abort') ||
+    code.includes('cancel') ||
+    message.includes('cancel') ||
+    message.includes('dismiss')
+  );
 }
 
 async function openShareSheet(fileUri, mimeType, dialogTitle, uti) {
-  const available = await Sharing.isAvailableAsync();
-  if (!available) {
-    throw new Error('The native share sheet is unavailable on this device.');
+  const sharingAvailable = await Sharing.isAvailableAsync();
+  if (!sharingAvailable) {
+    throw new Error('Native share sheet is unavailable on this device.');
   }
 
   try {
@@ -269,7 +628,7 @@ async function openShareSheet(fileUri, mimeType, dialogTitle, uti) {
 
 /**
  * Generates a formatted JSON report in accessible app storage, verifies it, and opens the share sheet.
- * @param {{ generatedAt: string, sections: Array<{ title: string, rows: Array<{ label: string, value: string }> }> }} report
+ * @param {{ generatedAt: string, runtimeMode?: string, statusCounts?: Record<string, number>, sections: Array<{ id?: string, group?: string, title: string, rows: Array<{ label: string, status?: string, detail?: string, value: string }> }> }} report
  * @returns {Promise<{ status: 'shared' | 'cancelled', fileUri: string, filename: string, sizeBytes: number }>}
  */
 export async function exportReportAsJson(report) {
@@ -290,12 +649,38 @@ export async function exportReportAsJson(report) {
     runtimeMode: report.runtimeMode || null,
     generatedAt: report.generatedAt,
     generatedAtLocal: formatTimestamp(report.generatedAt),
+    statusCounts: report.statusCounts || countReportStatuses(report.sections),
     sections: report.sections.map(({ id, group, title, rows }) => ({
       ...(id ? { id } : {}),
       ...(group ? { group } : {}),
       title,
-      rows: rows.map(({ label, value }) => ({ label, value })),
+      rows: rows.map(
+        ({
+          label,
+          status,
+          detail,
+          value,
+          statusCode,
+          source,
+          apiLevel,
+          minApiLevel,
+          androidProperty,
+        }) => ({
+          label,
+          status: normalizeReportStatus(status || REPORT_STATUSES.AVAILABLE),
+          ...(statusCode ? { statusCode } : {}),
+          ...(detail ? { detail } : {}),
+          value,
+          ...(source ? { source } : {}),
+          ...(typeof apiLevel === 'number' ? { apiLevel } : {}),
+          ...(typeof minApiLevel === 'number' ? { minApiLevel } : {}),
+          ...(androidProperty ? { androidProperty } : {}),
+        })
+      ),
     })),
+    ...(report.applicationIntelligence
+      ? { applicationIntelligence: sanitizeIntelligenceForExport(report.applicationIntelligence) }
+      : {}),
   };
 
   const jsonContent = JSON.stringify(exportPayload, null, 2);
@@ -325,7 +710,7 @@ export async function exportReportAsJson(report) {
 
 /**
  * Generates HTML -> PDF -> verifies/copies into accessible app storage -> opens native share sheet.
- * @param {{ generatedAt: string, sections: Array<{ title: string, rows: Array<{ label: string, value: string }> }> }} report
+ * @param {{ generatedAt: string, runtimeMode?: string, statusCounts?: Record<string, number>, sections: Array<{ title: string, rows: Array<{ label: string, status?: string, detail?: string, value: string }> }> }} report
  * @returns {Promise<{ status: 'shared' | 'cancelled', fileUri: string, filename: string, sizeBytes: number }>}
  */
 export async function exportReportAsPdf(report) {

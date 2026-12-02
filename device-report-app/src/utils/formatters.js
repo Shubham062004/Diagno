@@ -1,5 +1,203 @@
 export const NOT_AVAILABLE = 'Not Available';
 
+export const REPORT_STATUSES = Object.freeze({
+  AVAILABLE: 'Available',
+  REQUIRES_DEV_BUILD: 'Requires Development Build',
+  PERMISSION_REQUIRED: 'Permission Required',
+  RESTRICTED_BY_ANDROID: 'Restricted by Android',
+  UNSUPPORTED_HARDWARE: 'Unsupported Hardware',
+  UNSUPPORTED_API: 'Unsupported API',
+  OEM_RESTRICTED: 'OEM Restricted',
+  COLLECTION_FAILED: 'Collection Failed',
+  NOT_TESTED: 'Not Tested',
+});
+
+export const REPORT_STATUS_CODES = Object.freeze({
+  [REPORT_STATUSES.AVAILABLE]: 'available',
+  [REPORT_STATUSES.PERMISSION_REQUIRED]: 'permission_required',
+  [REPORT_STATUSES.RESTRICTED_BY_ANDROID]: 'restricted_by_android',
+  [REPORT_STATUSES.OEM_RESTRICTED]: 'oem_restricted',
+  [REPORT_STATUSES.UNSUPPORTED_HARDWARE]: 'unsupported_hardware',
+  [REPORT_STATUSES.UNSUPPORTED_API]: 'unsupported_api',
+  [REPORT_STATUSES.REQUIRES_DEV_BUILD]: 'requires_development_build',
+  [REPORT_STATUSES.COLLECTION_FAILED]: 'collection_failed',
+  [REPORT_STATUSES.NOT_TESTED]: 'not_tested',
+});
+
+const VALID_STATUS_SET = new Set(Object.values(REPORT_STATUSES));
+const STATUS_CODE_TO_LABEL = Object.freeze(
+  Object.fromEntries(Object.entries(REPORT_STATUS_CODES).map(([label, code]) => [code, label]))
+);
+
+/**
+ * Normalizes an arbitrary status value or Phase 7 statusCode to one of the 9 supported report statuses.
+ * @param {unknown} status
+ * @returns {string}
+ */
+export function normalizeReportStatus(status) {
+  if (typeof status === 'string') {
+    if (VALID_STATUS_SET.has(status)) {
+      return status;
+    }
+    const normalizedCode = status.trim().toLowerCase();
+    if (STATUS_CODE_TO_LABEL[normalizedCode]) {
+      return STATUS_CODE_TO_LABEL[normalizedCode];
+    }
+  }
+  return REPORT_STATUSES.COLLECTION_FAILED;
+}
+
+/**
+ * Maps a report status label (or canonical code) to its canonical Phase 7 snake_case statusCode.
+ * @param {unknown} status
+ * @returns {string}
+ */
+export function toStatusCode(status) {
+  const safeLabel = normalizeReportStatus(status);
+  return REPORT_STATUS_CODES[safeLabel] || 'collection_failed';
+}
+
+/**
+ * Formats a non-available status and optional reason into a clear non-empty label.
+ * @param {string} status
+ * @param {string | null} [detail]
+ * @returns {string}
+ */
+export function formatStatusValue(status, detail) {
+  const safeStatus = normalizeReportStatus(status);
+  const cleanDetail = typeof detail === 'string' ? detail.trim() : '';
+  return cleanDetail ? `${safeStatus} — ${cleanDetail}` : safeStatus;
+}
+
+/**
+ * Picks optional structured metadata fields when provided on diagnostic rows.
+ * @param {unknown} metadata
+ * @returns {Record<string, unknown>}
+ */
+function pickRowMetadata(metadata) {
+  if (!metadata || typeof metadata !== 'object') {
+    return {};
+  }
+
+  return {
+    ...(typeof metadata.statusCode === 'string' && metadata.statusCode.trim()
+      ? { statusCode: metadata.statusCode.trim() }
+      : {}),
+    ...(typeof metadata.source === 'string' && metadata.source.trim()
+      ? { source: metadata.source.trim() }
+      : {}),
+    ...(typeof metadata.timestamp === 'number' && Number.isFinite(metadata.timestamp)
+      ? { timestamp: metadata.timestamp }
+      : typeof metadata.timestamp === 'string' && metadata.timestamp.trim()
+        ? { timestamp: metadata.timestamp.trim() }
+        : {}),
+    ...(typeof metadata.permissionRequirement === 'string' && metadata.permissionRequirement.trim()
+      ? { permissionRequirement: metadata.permissionRequirement.trim() }
+      : {}),
+    ...(typeof metadata.errorDetails === 'string' && metadata.errorDetails.trim()
+      ? { errorDetails: metadata.errorDetails.trim() }
+      : {}),
+    ...(typeof metadata.isLive === 'boolean' ? { isLive: metadata.isLive } : {}),
+    ...(typeof metadata.apiLevel === 'number' && Number.isFinite(metadata.apiLevel)
+      ? { apiLevel: metadata.apiLevel }
+      : {}),
+    ...(typeof metadata.minApiLevel === 'number' && Number.isFinite(metadata.minApiLevel)
+      ? { minApiLevel: metadata.minApiLevel }
+      : {}),
+    ...(typeof metadata.androidProperty === 'string' && metadata.androidProperty.trim()
+      ? { androidProperty: metadata.androidProperty.trim() }
+      : {}),
+  };
+}
+
+/**
+ * Creates a normalized diagnostic report row guaranteed never to be empty or misleading zero.
+ * @param {string} label
+ * @param {string} status
+ * @param {unknown} valueOrDetail
+ * @param {{ statusCode?: string, source?: string, timestamp?: number | string, permissionRequirement?: string, errorDetails?: string, isLive?: boolean, apiLevel?: number | null, minApiLevel?: number, androidProperty?: string } | null} [metadata]
+ * @returns {{ label: string, status: string, statusCode: string, timestamp: number | string, detail?: string, value: string, source?: string, permissionRequirement?: string, errorDetails?: string, isLive?: boolean, apiLevel?: number, minApiLevel?: number, androidProperty?: string }}
+ */
+export function createReportRow(label, status, valueOrDetail, metadata = null) {
+  const safeStatus = normalizeReportStatus(status);
+  const extraFields = pickRowMetadata(metadata);
+  const resolvedTimestamp = extraFields.timestamp ?? Date.now();
+
+  if (safeStatus === REPORT_STATUSES.AVAILABLE) {
+    const valueText =
+      typeof valueOrDetail === 'string' ? valueOrDetail.trim() : displayValue(valueOrDetail);
+    if (!valueText || valueText === NOT_AVAILABLE) {
+      return {
+        label,
+        status: REPORT_STATUSES.COLLECTION_FAILED,
+        ...extraFields,
+        timestamp: resolvedTimestamp,
+        statusCode: 'collection_failed',
+        detail: 'Reported value was empty',
+        errorDetails: extraFields.errorDetails || 'Reported value was empty',
+        value: formatStatusValue(REPORT_STATUSES.COLLECTION_FAILED, 'Reported value was empty'),
+      };
+    }
+    return {
+      label,
+      status: REPORT_STATUSES.AVAILABLE,
+      ...extraFields,
+      timestamp: resolvedTimestamp,
+      statusCode: extraFields.statusCode || toStatusCode(REPORT_STATUSES.AVAILABLE),
+      value: valueText,
+    };
+  }
+
+  const detailText =
+    typeof valueOrDetail === 'string' && valueOrDetail.trim() !== ''
+      ? valueOrDetail.trim()
+      : null;
+  const resolvedStatusCode =
+    safeStatus === REPORT_STATUSES.COLLECTION_FAILED
+      ? extraFields.statusCode && extraFields.statusCode !== 'available'
+        ? extraFields.statusCode
+        : 'collection_failed'
+      : extraFields.statusCode || toStatusCode(safeStatus);
+
+  return {
+    label,
+    status: safeStatus,
+    ...extraFields,
+    timestamp: resolvedTimestamp,
+    statusCode: resolvedStatusCode,
+    ...(detailText ? { detail: detailText } : {}),
+    ...(safeStatus === REPORT_STATUSES.COLLECTION_FAILED && !extraFields.errorDetails && detailText
+      ? { errorDetails: detailText }
+      : {}),
+    value: formatStatusValue(safeStatus, detailText),
+  };
+}
+
+/**
+ * Computes per-status counts across all report sections.
+ * @param {Array<{ rows: Array<{ status?: string }> }>} sections
+ * @returns {Record<string, number>}
+ */
+export function countReportStatuses(sections) {
+  const counts = Object.fromEntries(
+    Object.values(REPORT_STATUSES).map((status) => [status, 0])
+  );
+
+  if (!Array.isArray(sections)) {
+    return counts;
+  }
+
+  for (const section of sections) {
+    if (!Array.isArray(section?.rows)) continue;
+    for (const row of section.rows) {
+      const key = normalizeReportStatus(row?.status || REPORT_STATUSES.AVAILABLE);
+      counts[key] = (counts[key] || 0) + 1;
+    }
+  }
+
+  return counts;
+}
+
 /**
  * Formats an unavailable state with an optional human-readable explanation.
  * @param {string} [reason]
@@ -323,7 +521,7 @@ export function getErrorMessage(error) {
     return error.message;
   }
   if (typeof error === 'string' && error.trim()) {
-    return error;
+    return error.trim();
   }
   return 'An unexpected error occurred.';
 }

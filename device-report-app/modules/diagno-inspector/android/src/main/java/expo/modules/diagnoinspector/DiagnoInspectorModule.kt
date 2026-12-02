@@ -1,6 +1,7 @@
 package expo.modules.diagnoinspector
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.app.admin.DevicePolicyManager
@@ -15,6 +16,7 @@ import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.display.DisplayManager
 import android.hardware.usb.UsbManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -22,6 +24,7 @@ import android.media.MediaCodecList
 import android.media.MediaDrm
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.ScanResult
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.nfc.NfcAdapter
@@ -34,9 +37,12 @@ import android.os.Process
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.system.Os
+import android.system.OsConstants
+import android.telephony.CellInfoCdma
 import android.telephony.CellInfoGsm
 import android.telephony.CellInfoLte
 import android.telephony.CellInfoNr
+import android.telephony.CellInfoTdscdma
 import android.telephony.CellInfoWcdma
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
@@ -49,6 +55,7 @@ import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -58,29 +65,76 @@ class DiagnoInspectorModule : Module() {
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
 
+  companion object {
+    private const val STATUS_AVAILABLE = "Available"
+    private const val STATUS_PERMISSION_REQUIRED = "Permission Required"
+    private const val STATUS_RESTRICTED_BY_ANDROID = "Restricted by Android"
+    private const val STATUS_UNSUPPORTED_HARDWARE = "Unsupported Hardware"
+    private const val STATUS_UNSUPPORTED_API = "Unsupported API"
+    private const val STATUS_OEM_RESTRICTED = "OEM Restricted"
+    private const val STATUS_COLLECTION_FAILED = "Collection Failed"
+
+    private const val CODE_AVAILABLE = "available"
+    private const val CODE_UNAVAILABLE = "unavailable"
+    private const val CODE_UNKNOWN_VALUE = "unknown_value"
+    private const val CODE_UNSUPPORTED_API = "unsupported_api"
+    private const val CODE_COLLECTION_FAILED = "collection_failed"
+    private const val SOURCE_ANDROID_BUILD_API = "Android Build API"
+  }
+
   override fun definition() = ModuleDefinition {
     Name("DiagnoInspector")
 
+    AsyncFunction("getHardwareIdentifiers") Coroutine { ->
+      collectHardwareIdentifiers()
+    }
+
+    AsyncFunction("getAppInventoryAsync") Coroutine { includeIcons: Boolean? ->
+      PackageInventoryHelper.collectInstalledApps(context, includeIcons ?: true)
+    }
+
+    AsyncFunction("getUsageAccessStatusAsync") Coroutine { ->
+      UsageStatsHelper.getUsageAccessStatus(context)
+    }
+
+    AsyncFunction("openUsageAccessSettingsAsync") Coroutine { ->
+      UsageStatsHelper.openUsageAccessSettings(context)
+    }
+
+    AsyncFunction("getScreenTimeReportAsync") Coroutine { beginTimeMs: Double, endTimeMs: Double ->
+      UsageStatsHelper.collectScreenTimeReport(context, beginTimeMs.toLong(), endTimeMs.toLong())
+    }
+
+    AsyncFunction("getBatteryAnalyticsSnapshotAsync") Coroutine { ->
+      BatteryAnalyticsHelper.collectBatterySnapshot(context)
+    }
+
     AsyncFunction("collectAllDiagnosticsAsync") Coroutine { ->
       mapOf(
-        "identityAndOs" to safeBlock { collectIdentityAndOs() },
-        "cpuAndMemory" to safeBlock { collectCpuAndMemory() },
-        "storage" to safeBlock { collectStorage() },
-        "battery" to safeBlock { collectBattery() },
-        "display" to safeBlock { collectDisplay() },
-        "network" to safeBlock { collectNetwork() },
-        "cellular" to safeBlock { collectCellular() },
-        "sensors" to safeBlock { collectSensors() },
-        "cameras" to safeBlock { collectCameras() },
-        "multimedia" to safeBlock { collectMultimedia() },
-        "security" to safeBlock { collectSecurity() },
-        "application" to safeBlock { collectApplication() },
-        "hardware" to safeBlock { collectHardwarePeripherals() }
+        "identityAndOs" to safeSection { collectIdentityAndOs() },
+        "cpuAndMemory" to safeSection { collectCpuAndMemory() },
+        "storage" to safeSection { collectStorage() },
+        "battery" to safeSection { collectBattery() },
+        "display" to safeSection { collectDisplay() },
+        "network" to safeSection { collectNetwork() },
+        "cellular" to safeSection { collectCellular() },
+        "sensors" to safeSection { collectSensors() },
+        "cameras" to safeSection { collectCameras() },
+        "multimedia" to safeSection { collectMultimedia() },
+        "security" to safeSection { collectSecurity() },
+        "application" to safeSection { collectApplication() },
+        "hardware" to safeSection { collectHardwarePeripherals() }
       )
     }
   }
 
-  private inline fun <T> safeBlock(block: () -> T): T? {
+  private fun fieldAvailable(value: Any?): Map<String, Any?> =
+    mapOf("status" to STATUS_AVAILABLE, "value" to value)
+
+  private fun fieldStatus(status: String, detail: String? = null): Map<String, Any?> =
+    mapOf("status" to status, "detail" to detail)
+
+  private inline fun <T> safeRaw(block: () -> T): T? {
     return try {
       block()
     } catch (_: Throwable) {
@@ -88,33 +142,213 @@ class DiagnoInspectorModule : Module() {
     }
   }
 
+  private inline fun safeSection(block: () -> Map<String, Any?>): Map<String, Any?> {
+    return try {
+      block()
+    } catch (t: Throwable) {
+      mapOf("_sectionError" to (t.message ?: t.javaClass.simpleName))
+    }
+  }
+
+  private inline fun safeField(
+    permissionHint: String? = null,
+    block: () -> Map<String, Any?>
+  ): Map<String, Any?> {
+    return try {
+      block()
+    } catch (_: SecurityException) {
+      fieldStatus(
+        STATUS_PERMISSION_REQUIRED,
+        permissionHint ?: "Missing required Android permission"
+      )
+    } catch (t: Throwable) {
+      fieldStatus(STATUS_COLLECTION_FAILED, t.message ?: t.javaClass.simpleName)
+    }
+  }
+
   private fun hasPermission(permission: String): Boolean {
     return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
   }
 
+  private fun hasFeature(feature: String): Boolean {
+    return safeRaw { context.packageManager.hasSystemFeature(feature) } ?: false
+  }
+
+  private fun cleanBuildField(raw: String?, oemReason: String): Map<String, Any?> {
+    val value = raw?.trim()
+    return if (value.isNullOrEmpty() || value.equals(Build.UNKNOWN, ignoreCase = true)) {
+      fieldStatus(STATUS_OEM_RESTRICTED, oemReason)
+    } else {
+      fieldAvailable(value)
+    }
+  }
+
+  private fun readBuildIdentifier(
+    minApiLevel: Int,
+    propertyName: String,
+    reader: () -> String?
+  ): Map<String, Any?> {
+    val sdkInt = Build.VERSION.SDK_INT
+    if (sdkInt < minApiLevel) {
+      return mapOf(
+        "status" to STATUS_UNSUPPORTED_API,
+        "statusCode" to CODE_UNSUPPORTED_API,
+        "value" to null,
+        "detail" to "$propertyName requires Android API $minApiLevel+ (device runs API $sdkInt)",
+        "source" to SOURCE_ANDROID_BUILD_API,
+        "apiLevel" to sdkInt,
+        "minApiLevel" to minApiLevel,
+        "property" to propertyName
+      )
+    }
+
+    return try {
+      val trimmed = reader()?.trim()
+      when {
+        trimmed.isNullOrEmpty() -> mapOf(
+          "status" to STATUS_OEM_RESTRICTED,
+          "statusCode" to CODE_UNAVAILABLE,
+          "value" to null,
+          "detail" to "$propertyName returned null or empty by device firmware",
+          "source" to SOURCE_ANDROID_BUILD_API,
+          "apiLevel" to sdkInt,
+          "minApiLevel" to minApiLevel,
+          "property" to propertyName
+        )
+        trimmed.equals(Build.UNKNOWN, ignoreCase = true) ||
+          trimmed.equals("unknown", ignoreCase = true) -> mapOf(
+          "status" to STATUS_OEM_RESTRICTED,
+          "statusCode" to CODE_UNKNOWN_VALUE,
+          "value" to null,
+          "detail" to "$propertyName returned Android Build.UNKNOWN ('unknown')",
+          "source" to SOURCE_ANDROID_BUILD_API,
+          "apiLevel" to sdkInt,
+          "minApiLevel" to minApiLevel,
+          "property" to propertyName
+        )
+        else -> mapOf(
+          "status" to STATUS_AVAILABLE,
+          "statusCode" to CODE_AVAILABLE,
+          "value" to trimmed,
+          "detail" to null,
+          "source" to SOURCE_ANDROID_BUILD_API,
+          "apiLevel" to sdkInt,
+          "minApiLevel" to minApiLevel,
+          "property" to propertyName
+        )
+      }
+    } catch (t: Throwable) {
+      mapOf(
+        "status" to STATUS_COLLECTION_FAILED,
+        "statusCode" to CODE_COLLECTION_FAILED,
+        "value" to null,
+        "detail" to (t.message ?: t.javaClass.simpleName),
+        "source" to SOURCE_ANDROID_BUILD_API,
+        "apiLevel" to sdkInt,
+        "minApiLevel" to minApiLevel,
+        "property" to propertyName
+      )
+    }
+  }
+
+  private fun collectHardwareIdentifiers(): Map<String, Any?> {
+    return mapOf(
+      "board" to readBuildIdentifier(Build.VERSION_CODES.BASE, "Build.BOARD") { Build.BOARD },
+      "hardware" to readBuildIdentifier(Build.VERSION_CODES.FROYO, "Build.HARDWARE") { Build.HARDWARE },
+      "sku" to readBuildIdentifier(Build.VERSION_CODES.S, "Build.SKU") {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SKU else null
+      },
+      "odmSku" to readBuildIdentifier(Build.VERSION_CODES.S, "Build.ODM_SKU") {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.ODM_SKU else null
+      },
+      "bootloader" to readBuildIdentifier(Build.VERSION_CODES.FROYO, "Build.BOOTLOADER") { Build.BOOTLOADER },
+      "source" to SOURCE_ANDROID_BUILD_API,
+      "apiLevel" to Build.VERSION.SDK_INT
+    )
+  }
+
   private fun collectIdentityAndOs(): Map<String, Any?> {
-    val uname = safeBlock { Os.uname() }
-    val radioVersion = safeBlock { Build.getRadioVersion() }?.takeIf { it.isNotBlank() }
+    val uname = safeRaw { Os.uname() }
+    val hasTelephony = hasFeature(PackageManager.FEATURE_TELEPHONY)
+    val hwIds = collectHardwareIdentifiers()
+
+    val radioField = safeField {
+      val radio = Build.getRadioVersion()?.trim()
+      when {
+        !radio.isNullOrEmpty() && !radio.equals(Build.UNKNOWN, ignoreCase = true) -> fieldAvailable(radio)
+        !hasTelephony -> fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device has no cellular baseband radio")
+        else -> fieldStatus(STATUS_OEM_RESTRICTED, "Baseband version omitted by firmware")
+      }
+    }
+
+    val socManufField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      cleanBuildField(Build.SOC_MANUFACTURER, "SoC manufacturer omitted by OEM")
+    } else {
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 12 (API 31)+")
+    }
+
+    val socModelField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      cleanBuildField(Build.SOC_MODEL, "SoC model omitted by OEM")
+    } else {
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 12 (API 31)+")
+    }
+
+    val secPatchField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      cleanBuildField(Build.VERSION.SECURITY_PATCH, "Security patch level omitted")
+    } else {
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 6 (API 23)+")
+    }
+
+    val buildTypeTags = listOfNotNull(
+      Build.TYPE?.takeIf { it.isNotBlank() },
+      Build.TAGS?.takeIf { it.isNotBlank() }
+    ).joinToString(" / ")
+
+    val javaVmField = safeField {
+      val vm = System.getProperty("java.vm.version")?.trim()
+      if (!vm.isNullOrEmpty()) fieldAvailable(vm)
+      else fieldStatus(STATUS_COLLECTION_FAILED, "java.vm.version property unavailable")
+    }
+
+    val kernelReleaseField = safeField {
+      val release = uname?.release?.takeIf { it.isNotBlank() }
+        ?: System.getProperty("os.version")?.takeIf { it.isNotBlank() }
+      if (release != null) fieldAvailable(release)
+      else fieldStatus(STATUS_COLLECTION_FAILED, "Kernel release unavailable")
+    }
+
+    val kernelMachineField = safeField {
+      val machine = uname?.machine?.takeIf { it.isNotBlank() }
+        ?: System.getProperty("os.arch")?.takeIf { it.isNotBlank() }
+      if (machine != null) fieldAvailable(machine)
+      else fieldStatus(STATUS_COLLECTION_FAILED, "Kernel architecture unavailable")
+    }
+
+    val kernelVersionField = safeField {
+      val version = uname?.version?.takeIf { it.isNotBlank() }
+      if (version != null) fieldAvailable(version)
+      else fieldStatus(STATUS_RESTRICTED_BY_ANDROID, "Kernel build string unavailable")
+    }
 
     return mapOf(
-      "board" to Build.BOARD,
-      "hardware" to Build.HARDWARE,
-      "bootloader" to Build.BOOTLOADER,
-      "radioVersion" to radioVersion,
-      "sku" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SKU else null,
-      "odmSku" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.ODM_SKU else null,
-      "socManufacturer" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER else null,
-      "socModel" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null,
-      "securityPatch" to Build.VERSION.SECURITY_PATCH,
-      "codename" to Build.VERSION.CODENAME,
-      "incremental" to Build.VERSION.INCREMENTAL,
-      "buildType" to Build.TYPE,
-      "buildTags" to Build.TAGS,
-      "javaVmVersion" to safeBlock { System.getProperty("java.vm.version") },
-      "kernelSysname" to uname?.sysname,
-      "kernelRelease" to uname?.release,
-      "kernelMachine" to uname?.machine,
-      "kernelVersion" to uname?.version
+      "board" to hwIds["board"],
+      "hardware" to hwIds["hardware"],
+      "bootloader" to hwIds["bootloader"],
+      "radioVersion" to radioField,
+      "sku" to hwIds["sku"],
+      "odmSku" to hwIds["odmSku"],
+      "socManufacturer" to socManufField,
+      "socModel" to socModelField,
+      "securityPatch" to secPatchField,
+      "codename" to cleanBuildField(Build.VERSION.CODENAME, "Codename unavailable"),
+      "incremental" to cleanBuildField(Build.VERSION.INCREMENTAL, "Incremental build unavailable"),
+      "buildTypeAndTags" to if (buildTypeTags.isNotEmpty()) fieldAvailable(buildTypeTags) else fieldStatus(STATUS_OEM_RESTRICTED, "Build type/tags omitted"),
+      "supported64BitAbis" to fieldAvailable(Build.SUPPORTED_64_BIT_ABIS.toList()),
+      "supported32BitAbis" to fieldAvailable(Build.SUPPORTED_32_BIT_ABIS.toList()),
+      "javaVmVersion" to javaVmField,
+      "kernelRelease" to kernelReleaseField,
+      "kernelMachine" to kernelMachineField,
+      "kernelVersion" to kernelVersionField
     )
   }
 
@@ -122,202 +356,436 @@ class DiagnoInspectorModule : Module() {
     val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
 
-    val thermalStatusLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && powerManager != null) {
-      when (powerManager.currentThermalStatus) {
-        PowerManager.THERMAL_STATUS_NONE -> "None (Normal)"
-        PowerManager.THERMAL_STATUS_LIGHT -> "Light"
-        PowerManager.THERMAL_STATUS_MODERATE -> "Moderate"
-        PowerManager.THERMAL_STATUS_SEVERE -> "Severe"
-        PowerManager.THERMAL_STATUS_CRITICAL -> "Critical"
-        PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergency"
-        PowerManager.THERMAL_STATUS_SHUTDOWN -> "Shutdown"
-        else -> "Unknown"
+    val cpuCoreField = safeField {
+      val configured = safeRaw { Os.sysconf(OsConstants._SC_NPROCESSORS_CONF).toInt() }
+        ?.takeIf { it > 0 }
+      val online = Runtime.getRuntime().availableProcessors().takeIf { it > 0 }
+      when {
+        configured != null && online != null && configured != online ->
+          fieldAvailable("$configured configured ($online currently online)")
+        configured != null -> fieldAvailable("$configured")
+        online != null -> fieldAvailable("$online (online)")
+        else -> fieldStatus(STATUS_COLLECTION_FAILED, "Unable to query CPU count")
       }
-    } else {
-      null
     }
 
-    val thermalHeadroom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && powerManager != null) {
-      safeBlock {
+    val thermalStatusField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 10 (API 29)+")
+      powerManager == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "PowerManager service unavailable")
+      else -> safeField {
+        val status = when (powerManager.currentThermalStatus) {
+          PowerManager.THERMAL_STATUS_NONE -> "None (Normal)"
+          PowerManager.THERMAL_STATUS_LIGHT -> "Light"
+          PowerManager.THERMAL_STATUS_MODERATE -> "Moderate"
+          PowerManager.THERMAL_STATUS_SEVERE -> "Severe"
+          PowerManager.THERMAL_STATUS_CRITICAL -> "Critical"
+          PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergency"
+          PowerManager.THERMAL_STATUS_SHUTDOWN -> "Shutdown"
+          else -> null
+        }
+        if (status != null) fieldAvailable(status)
+        else fieldStatus(STATUS_OEM_RESTRICTED, "Thermal status not reported by HAL")
+      }
+    }
+
+    val thermalHeadroomField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 11 (API 30)+")
+      powerManager == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "PowerManager service unavailable")
+      else -> safeField {
         val v = powerManager.getThermalHeadroom(0)
-        if (!v.isNaN() && v.isFinite()) v.toDouble() else null
+        if (!v.isNaN() && v.isFinite()) fieldAvailable(v.toDouble())
+        else fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Thermal headroom unsupported by skin sensor HAL or rate-limited")
       }
-    } else {
-      null
     }
 
-    var totalMem: Double? = null
-    var availMem: Double? = null
-    var usedMem: Double? = null
-    var lowMemory: Boolean? = null
-    var threshold: Double? = null
-    var isLowRamDevice: Boolean? = null
+    val sustainedPerfField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.N ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 7 (API 24)+")
+      powerManager == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "PowerManager service unavailable")
+      else -> safeField { fieldAvailable(powerManager.isSustainedPerformanceModeSupported) }
+    }
+
+    val deviceIdleField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.M ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 6 (API 23)+")
+      powerManager == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "PowerManager service unavailable")
+      else -> safeField { fieldAvailable(powerManager.isDeviceIdleMode) }
+    }
+
+    var totalMemField: Map<String, Any?> = fieldStatus(STATUS_COLLECTION_FAILED, "ActivityManager unavailable")
+    var availMemField: Map<String, Any?> = fieldStatus(STATUS_COLLECTION_FAILED, "ActivityManager unavailable")
+    var usedMemField: Map<String, Any?> = fieldStatus(STATUS_COLLECTION_FAILED, "ActivityManager unavailable")
+    var lowMemoryField: Map<String, Any?> = fieldStatus(STATUS_COLLECTION_FAILED, "ActivityManager unavailable")
+    var lowThresholdField: Map<String, Any?> = fieldStatus(STATUS_COLLECTION_FAILED, "ActivityManager unavailable")
+    var isLowRamField: Map<String, Any?> = fieldStatus(STATUS_COLLECTION_FAILED, "ActivityManager unavailable")
 
     if (activityManager != null) {
-      val memInfo = ActivityManager.MemoryInfo()
-      activityManager.getMemoryInfo(memInfo)
-      totalMem = memInfo.totalMem.toDouble()
-      availMem = memInfo.availMem.toDouble()
-      usedMem = (memInfo.totalMem - memInfo.availMem).coerceAtLeast(0L).toDouble()
-      lowMemory = memInfo.lowMemory
-      threshold = memInfo.threshold.toDouble()
-      isLowRamDevice = activityManager.isLowRamDevice
+      safeField {
+        val memInfo = ActivityManager.MemoryInfo()
+        activityManager.getMemoryInfo(memInfo)
+        totalMemField = if (memInfo.totalMem > 0L) fieldAvailable(memInfo.totalMem.toDouble())
+        else fieldStatus(STATUS_COLLECTION_FAILED, "Invalid totalMem reported")
+        availMemField = if (memInfo.availMem >= 0L) fieldAvailable(memInfo.availMem.toDouble())
+        else fieldStatus(STATUS_COLLECTION_FAILED, "Invalid availMem reported")
+        usedMemField = if (memInfo.totalMem > 0L && memInfo.availMem >= 0L) {
+          fieldAvailable((memInfo.totalMem - memInfo.availMem).coerceAtLeast(0L).toDouble())
+        } else {
+          fieldStatus(STATUS_COLLECTION_FAILED, "Cannot derive used RAM")
+        }
+        lowMemoryField = fieldAvailable(memInfo.lowMemory)
+        lowThresholdField = if (memInfo.threshold >= 0L) fieldAvailable(memInfo.threshold.toDouble())
+        else fieldStatus(STATUS_COLLECTION_FAILED, "Invalid threshold reported")
+        isLowRamField = fieldAvailable(activityManager.isLowRamDevice)
+        fieldAvailable(true)
+      }
     }
 
-    val debugMem = Debug.MemoryInfo()
-    Debug.getMemoryInfo(debugMem)
+    val processPssField = safeField {
+      val debugMem = Debug.MemoryInfo()
+      Debug.getMemoryInfo(debugMem)
+      if (debugMem.totalPss > 0) fieldAvailable(debugMem.totalPss.toDouble())
+      else fieldStatus(STATUS_COLLECTION_FAILED, "Process PSS reported zero")
+    }
+
+    val processBreakdownField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      safeField {
+        val debugMem = Debug.MemoryInfo()
+        Debug.getMemoryInfo(debugMem)
+        val stats = debugMem.memoryStats
+        val javaKb = stats["summary.java-heap"]?.toLongOrNull()
+        val nativeKb = stats["summary.native-heap"]?.toLongOrNull()
+        val graphicsKb = stats["summary.graphics"]?.toLongOrNull()
+        val codeKb = stats["summary.code"]?.toLongOrNull()
+        val stackKb = stats["summary.stack"]?.toLongOrNull()
+        val swapKb = stats["summary.total-swap"]?.toLongOrNull()
+        fieldAvailable(
+          mapOf(
+            "javaHeapKb" to javaKb?.toDouble(),
+            "nativeHeapKb" to nativeKb?.toDouble(),
+            "graphicsKb" to graphicsKb?.toDouble(),
+            "codeKb" to codeKb?.toDouble(),
+            "stackKb" to stackKb?.toDouble(),
+            "swapKb" to swapKb?.toDouble()
+          )
+        )
+      }
+    } else {
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 6 (API 23)+")
+    }
 
     return mapOf(
-      "cpuCoreCount" to Runtime.getRuntime().availableProcessors(),
-      "thermalStatus" to thermalStatusLabel,
-      "thermalHeadroom" to thermalHeadroom,
-      "totalMemBytes" to totalMem,
-      "availMemBytes" to availMem,
-      "usedMemBytes" to usedMem,
-      "lowMemory" to lowMemory,
-      "lowMemThresholdBytes" to threshold,
-      "isLowRamDevice" to isLowRamDevice,
-      "processPssKb" to debugMem.totalPss
+      "cpuCoreCount" to cpuCoreField,
+      "thermalStatus" to thermalStatusField,
+      "thermalHeadroom" to thermalHeadroomField,
+      "sustainedPerformanceSupported" to sustainedPerfField,
+      "deviceIdleMode" to deviceIdleField,
+      "totalMemBytes" to totalMemField,
+      "availMemBytes" to availMemField,
+      "usedMemBytes" to usedMemField,
+      "lowMemory" to lowMemoryField,
+      "lowMemThresholdBytes" to lowThresholdField,
+      "isLowRamDevice" to isLowRamField,
+      "processPssKb" to processPssField,
+      "processMemoryBreakdown" to processBreakdownField
     )
   }
 
   private fun collectStorage(): Map<String, Any?> {
-    val rootStat = safeBlock { StatFs(Environment.getRootDirectory().absolutePath) }
-    val systemTotalBytes = rootStat?.let { (it.blockCountLong * it.blockSizeLong).toDouble() }
-    val systemFreeBytes = rootStat?.let { (it.availableBlocksLong * it.blockSizeLong).toDouble() }
+    val systemTotalField = safeField {
+      val stat = StatFs(Environment.getRootDirectory().absolutePath)
+      val bytes = stat.totalBytes.toDouble()
+      if (bytes > 0) fieldAvailable(bytes) else fieldStatus(STATUS_COLLECTION_FAILED, "Root StatFs returned 0")
+    }
+
+    val systemFreeField = safeField {
+      val stat = StatFs(Environment.getRootDirectory().absolutePath)
+      fieldAvailable(stat.availableBytes.toDouble())
+    }
 
     val storageManager = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
-    val volumes = mutableListOf<Map<String, Any?>>()
-    if (storageManager != null) {
-      for (vol in storageManager.storageVolumes) {
-        val dir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) vol.directory else null
-        val volStat = if (dir != null && vol.state == Environment.MEDIA_MOUNTED) {
-          safeBlock { StatFs(dir.absolutePath) }
-        } else {
-          null
-        }
-        volumes.add(
+    val statsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      context.getSystemService(Context.STORAGE_STATS_SERVICE) as? StorageStatsManager
+    } else {
+      null
+    }
+
+    val volumesField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.N ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 7 (API 24)+")
+      storageManager == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "StorageManager unavailable")
+      else -> safeField {
+        val volumes = storageManager.storageVolumes.map { vol ->
+          var totalBytes: Double? = null
+          var freeBytes: Double? = null
+          var sizeNote: String? = null
+
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val dir = vol.directory
+            if (dir != null && vol.state == Environment.MEDIA_MOUNTED) {
+              val volStat = safeRaw { StatFs(dir.absolutePath) }
+              totalBytes = volStat?.totalBytes?.toDouble()
+              freeBytes = volStat?.availableBytes?.toDouble()
+            }
+          } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vol.isPrimary && statsManager != null) {
+            totalBytes = safeRaw { statsManager.getTotalBytes(StorageManager.UUID_DEFAULT).toDouble() }
+            freeBytes = safeRaw { statsManager.getFreeBytes(StorageManager.UUID_DEFAULT).toDouble() }
+          } else {
+            sizeNote = "Volume byte sizes require Android 11 (API 30)+"
+          }
+
           mapOf(
             "description" to vol.getDescription(context),
             "isPrimary" to vol.isPrimary,
             "isRemovable" to vol.isRemovable,
             "isEmulated" to vol.isEmulated,
             "state" to vol.state,
-            "totalBytes" to volStat?.let { (it.blockCountLong * it.blockSizeLong).toDouble() },
-            "freeBytes" to volStat?.let { (it.availableBlocksLong * it.blockSizeLong).toDouble() }
+            "totalBytes" to totalBytes,
+            "freeBytes" to freeBytes,
+            "sizeNote" to sizeNote
           )
-        )
+        }
+        fieldAvailable(volumes)
       }
     }
 
-    var appBytes: Double? = null
-    var dataBytes: Double? = null
-    var cacheBytes: Double? = null
+    var appBytesField: Map<String, Any?> = fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 8 (API 26)+")
+    var dataBytesField: Map<String, Any?> = fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 8 (API 26)+")
+    var cacheBytesField: Map<String, Any?> = fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 8 (API 26)+")
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      safeBlock {
-        val statsManager = context.getSystemService(Context.STORAGE_STATS_SERVICE) as? StorageStatsManager
-        val stats = statsManager?.queryStatsForPackage(
-          StorageManager.UUID_DEFAULT,
-          context.packageName,
-          Process.myUserHandle()
-        )
-        if (stats != null) {
-          appBytes = stats.appBytes.toDouble()
-          dataBytes = stats.dataBytes.toDouble()
-          cacheBytes = stats.cacheBytes.toDouble()
+      if (statsManager == null) {
+        appBytesField = fieldStatus(STATUS_COLLECTION_FAILED, "StorageStatsManager unavailable")
+        dataBytesField = appBytesField
+        cacheBytesField = appBytesField
+      } else {
+        safeField {
+          val stats = statsManager.queryStatsForPackage(
+            StorageManager.UUID_DEFAULT,
+            context.packageName,
+            Process.myUserHandle()
+          )
+          appBytesField = fieldAvailable(stats.appBytes.toDouble())
+          dataBytesField = fieldAvailable(stats.dataBytes.toDouble())
+          cacheBytesField = fieldAvailable(stats.cacheBytes.toDouble())
+          fieldAvailable(true)
+        }.let { result ->
+          if (result["status"] != STATUS_AVAILABLE) {
+            appBytesField = result
+            dataBytesField = result
+            cacheBytesField = result
+          }
         }
       }
     }
 
     return mapOf(
-      "systemTotalBytes" to systemTotalBytes,
-      "systemFreeBytes" to systemFreeBytes,
-      "volumes" to volumes,
-      "appBytes" to appBytes,
-      "dataBytes" to dataBytes,
-      "cacheBytes" to cacheBytes
+      "systemTotalBytes" to systemTotalField,
+      "systemFreeBytes" to systemFreeField,
+      "volumes" to volumesField,
+      "appBytes" to appBytesField,
+      "dataBytes" to dataBytesField,
+      "cacheBytes" to cacheBytesField
     )
   }
 
   private fun collectBattery(): Map<String, Any?> {
     val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-    val intent = context.applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val intent = safeRaw {
+      context.applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    }
 
-    val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)?.let { value ->
-      when (value) {
-        BatteryManager.BATTERY_PLUGGED_AC -> "AC Adapter"
-        BatteryManager.BATTERY_PLUGGED_USB -> "USB"
-        BatteryManager.BATTERY_PLUGGED_WIRELESS -> "Wireless"
-        BatteryManager.BATTERY_PLUGGED_DOCK -> "Dock"
-        0 -> "Unplugged"
-        else -> "Other"
+    if (intent == null) {
+      val failed = fieldStatus(STATUS_COLLECTION_FAILED, "ACTION_BATTERY_CHANGED broadcast unavailable")
+      return mapOf(
+        "present" to failed,
+        "powerSource" to failed,
+        "health" to failed,
+        "temperatureC" to failed,
+        "voltageMv" to failed,
+        "technology" to failed,
+        "cycleCount" to failed,
+        "isCharging" to failed,
+        "chargeTimeRemainingMs" to failed,
+        "chargeCounterMicroAh" to failed,
+        "currentNowMicroA" to failed,
+        "currentAverageMicroA" to failed,
+        "energyCounterNwh" to failed
+      )
+    }
+
+    val batteryPresent = intent.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
+    if (!batteryPresent) {
+      val noBattery = fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "No physical battery detected")
+      return mapOf(
+        "present" to fieldAvailable(false),
+        "powerSource" to noBattery,
+        "health" to noBattery,
+        "temperatureC" to noBattery,
+        "voltageMv" to noBattery,
+        "technology" to noBattery,
+        "cycleCount" to noBattery,
+        "isCharging" to noBattery,
+        "chargeTimeRemainingMs" to noBattery,
+        "chargeCounterMicroAh" to noBattery,
+        "currentNowMicroA" to noBattery,
+        "currentAverageMicroA" to noBattery,
+        "energyCounterNwh" to noBattery
+      )
+    }
+
+    val pluggedRaw = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)
+    val powerSourceField = when {
+      pluggedRaw < 0 -> fieldStatus(STATUS_OEM_RESTRICTED, "Plugged source not reported")
+      pluggedRaw == 0 -> fieldAvailable("Unplugged")
+      else -> {
+        val sources = mutableListOf<String>()
+        if ((pluggedRaw and BatteryManager.BATTERY_PLUGGED_AC) != 0) sources.add("AC Adapter")
+        if ((pluggedRaw and BatteryManager.BATTERY_PLUGGED_USB) != 0) sources.add("USB")
+        if ((pluggedRaw and BatteryManager.BATTERY_PLUGGED_WIRELESS) != 0) sources.add("Wireless")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+          (pluggedRaw and BatteryManager.BATTERY_PLUGGED_DOCK) != 0
+        ) {
+          sources.add("Dock")
+        }
+        fieldAvailable(if (sources.isNotEmpty()) sources.joinToString(" + ") else "Other ($pluggedRaw)")
       }
     }
 
-    val health = intent?.getIntExtra(BatteryManager.EXTRA_HEALTH, BatteryManager.BATTERY_HEALTH_UNKNOWN)?.let { value ->
-      when (value) {
-        BatteryManager.BATTERY_HEALTH_GOOD -> "Good"
-        BatteryManager.BATTERY_HEALTH_OVERHEAT -> "Overheat"
-        BatteryManager.BATTERY_HEALTH_DEAD -> "Dead"
-        BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE -> "Over-voltage"
-        BatteryManager.BATTERY_HEALTH_UNSPECIFIED_FAILURE -> "Unspecified Failure"
-        BatteryManager.BATTERY_HEALTH_COLD -> "Cold"
-        else -> "Unknown"
-      }
+    val healthRaw = intent.getIntExtra(BatteryManager.EXTRA_HEALTH, BatteryManager.BATTERY_HEALTH_UNKNOWN)
+    val healthField = when (healthRaw) {
+      BatteryManager.BATTERY_HEALTH_GOOD -> fieldAvailable("Good")
+      BatteryManager.BATTERY_HEALTH_OVERHEAT -> fieldAvailable("Overheat")
+      BatteryManager.BATTERY_HEALTH_DEAD -> fieldAvailable("Dead")
+      BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE -> fieldAvailable("Over-voltage")
+      BatteryManager.BATTERY_HEALTH_UNSPECIFIED_FAILURE -> fieldAvailable("Unspecified Failure")
+      BatteryManager.BATTERY_HEALTH_COLD -> fieldAvailable("Cold")
+      else -> fieldStatus(STATUS_OEM_RESTRICTED, "Battery health reported Unknown by HAL")
     }
 
-    val tempRaw = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
-    val temperatureC = if (tempRaw != Int.MIN_VALUE && tempRaw > -500 && tempRaw < 2000) tempRaw / 10.0 else null
-
-    val voltageRaw = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) ?: -1
-    val voltageMv = if (voltageRaw > 0) voltageRaw else null
-
-    val technology = intent?.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY)?.takeIf { it.isNotBlank() }
-
-    val cycleCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && intent != null) {
-      intent.getIntExtra("android.os.extra.CYCLE_COUNT", -1).takeIf { it >= 0 }
+    val tempRaw = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+    val tempField = if (tempRaw != Int.MIN_VALUE && tempRaw > -500 && tempRaw < 2000) {
+      fieldAvailable(tempRaw / 10.0)
     } else {
-      null
+      fieldStatus(STATUS_OEM_RESTRICTED, "Battery thermal sensor unavailable")
     }
 
-    val chargeCounterMicroAh = batteryManager
-      ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
-      ?.takeIf { it > 0 && it != Int.MIN_VALUE }
+    val voltageRaw = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1)
+    val voltageField = if (voltageRaw > 0) {
+      fieldAvailable(voltageRaw)
+    } else {
+      fieldStatus(STATUS_OEM_RESTRICTED, "Battery voltage not reported by HAL")
+    }
 
-    val currentNowMicroA = batteryManager
-      ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-      ?.takeIf { it != Int.MIN_VALUE }
+    val techRaw = intent.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY)?.trim()
+    val technologyField = if (!techRaw.isNullOrEmpty()) {
+      fieldAvailable(techRaw)
+    } else {
+      fieldStatus(STATUS_OEM_RESTRICTED, "Battery chemistry omitted by firmware")
+    }
 
-    val currentAvgMicroA = batteryManager
-      ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
-      ?.takeIf { it != Int.MIN_VALUE }
+    val cycleCountField = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 14 (API 34)+")
+    } else {
+      val count = intent.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, -1)
+      if (count >= 0) fieldAvailable(count)
+      else fieldStatus(STATUS_OEM_RESTRICTED, "Cycle count not exposed by battery HAL")
+    }
 
-    val energyCounterNwh = batteryManager
-      ?.getLongProperty(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER)
-      ?.takeIf { it > 0 && it != Long.MIN_VALUE }
-      ?.toDouble()
+    val isChargingField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.M ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 6 (API 23)+")
+      batteryManager == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "BatteryManager unavailable")
+      else -> safeField { fieldAvailable(batteryManager.isCharging) }
+    }
+
+    val chargeTimeField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.P ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 9 (API 28)+")
+      batteryManager == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "BatteryManager unavailable")
+      pluggedRaw == 0 ->
+        fieldAvailable("Not charging (Unplugged)")
+      else -> safeField {
+        val ms = batteryManager.computeChargeTimeRemaining()
+        if (ms > 0L) fieldAvailable(ms.toDouble())
+        else fieldStatus(STATUS_OEM_RESTRICTED, "Charge time estimate unavailable from HAL")
+      }
+    }
+
+    val chargeCounterField = if (batteryManager == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "BatteryManager unavailable")
+    } else {
+      safeField {
+        val v = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+        if (v != Int.MIN_VALUE && v > 0) fieldAvailable(v)
+        else fieldStatus(STATUS_OEM_RESTRICTED, "Fuel gauge HAL does not report charge counter")
+      }
+    }
+
+    val currentNowField = if (batteryManager == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "BatteryManager unavailable")
+    } else {
+      safeField {
+        val v = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        if (v != Int.MIN_VALUE) fieldAvailable(v)
+        else fieldStatus(STATUS_OEM_RESTRICTED, "Fuel gauge HAL does not report instantaneous current")
+      }
+    }
+
+    val currentAvgField = if (batteryManager == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "BatteryManager unavailable")
+    } else {
+      safeField {
+        val v = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
+        if (v != Int.MIN_VALUE) fieldAvailable(v)
+        else fieldStatus(STATUS_OEM_RESTRICTED, "Fuel gauge HAL does not report average current")
+      }
+    }
+
+    val energyCounterField = if (batteryManager == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "BatteryManager unavailable")
+    } else {
+      safeField {
+        val v = batteryManager.getLongProperty(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER)
+        if (v != Long.MIN_VALUE && v > 0L) fieldAvailable(v.toDouble())
+        else fieldStatus(STATUS_OEM_RESTRICTED, "Fuel gauge HAL does not report energy counter")
+      }
+    }
 
     return mapOf(
-      "powerSource" to plugged,
-      "health" to health,
-      "temperatureC" to temperatureC,
-      "voltageMv" to voltageMv,
-      "technology" to technology,
-      "cycleCount" to cycleCount,
-      "chargeCounterMicroAh" to chargeCounterMicroAh,
-      "currentNowMicroA" to currentNowMicroA,
-      "currentAverageMicroA" to currentAvgMicroA,
-      "energyCounterNwh" to energyCounterNwh
+      "present" to fieldAvailable(true),
+      "powerSource" to powerSourceField,
+      "health" to healthField,
+      "temperatureC" to tempField,
+      "voltageMv" to voltageField,
+      "technology" to technologyField,
+      "cycleCount" to cycleCountField,
+      "isCharging" to isChargingField,
+      "chargeTimeRemainingMs" to chargeTimeField,
+      "chargeCounterMicroAh" to chargeCounterField,
+      "currentNowMicroA" to currentNowField,
+      "currentAverageMicroA" to currentAvgField,
+      "energyCounterNwh" to energyCounterField
     )
   }
 
   private fun collectDisplay(): Map<String, Any?> {
+    val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
     val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-    @Suppress("DEPRECATION")
+
     val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      appContext.currentActivity?.display ?: windowManager?.defaultDisplay
+      appContext.currentActivity?.display ?: displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
     } else {
-      windowManager?.defaultDisplay
+      @Suppress("DEPRECATION")
+      displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: windowManager?.defaultDisplay
     }
 
     val metrics = DisplayMetrics()
@@ -328,215 +796,510 @@ class DiagnoInspectorModule : Module() {
       metrics.setTo(context.resources.displayMetrics)
     }
 
-    val currentMode = display?.mode
-    val refreshRateHz = currentMode?.refreshRate?.toDouble() ?: display?.refreshRate?.toDouble()
-    val supportedModes = display?.supportedModes
-      ?.map { "${it.physicalWidth}×${it.physicalHeight} @ ${it.refreshRate.roundToInt()} Hz" }
-      ?.distinct()
-      ?: emptyList()
-
-    val isHdr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && display != null) display.isHdr else null
-    val hdrTypes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && display != null) {
-      @Suppress("DEPRECATION")
-      display.hdrCapabilities?.supportedHdrTypes?.map { type ->
-        when (type) {
-          Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION -> "Dolby Vision"
-          Display.HdrCapabilities.HDR_TYPE_HDR10 -> "HDR10"
-          Display.HdrCapabilities.HDR_TYPE_HLG -> "HLG"
-          Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS -> "HDR10+"
-          else -> "HDR ($type)"
-        }
-      } ?: emptyList()
-    } else {
-      emptyList()
+    val refreshRateField = when {
+      display == null -> fieldStatus(STATUS_COLLECTION_FAILED, "Display handle unavailable")
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> safeField { fieldAvailable(display.mode.refreshRate.toDouble()) }
+      else -> safeField { fieldAvailable(display.refreshRate.toDouble()) }
     }
 
-    val isWideColorGamut = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      context.resources.configuration.isScreenWideColorGamut
-    } else {
-      null
+    val supportedModesField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.M ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 6 (API 23)+")
+      display == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "Display handle unavailable")
+      else -> safeField {
+        val modes = display.supportedModes
+          .map { "${it.physicalWidth}×${it.physicalHeight} @ ${it.refreshRate.roundToInt()} Hz" }
+          .distinct()
+        if (modes.isNotEmpty()) fieldAvailable(modes)
+        else fieldStatus(STATUS_OEM_RESTRICTED, "No display modes returned")
+      }
     }
 
-    val diagonalInches = if (metrics.xdpi > 0f && metrics.ydpi > 0f) {
+    val isHdrField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.O ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 8 (API 26)+")
+      display == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "Display handle unavailable")
+      else -> safeField { fieldAvailable(display.isHdr) }
+    }
+
+    val hdrTypesField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.N ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 7 (API 24)+")
+      display == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "Display handle unavailable")
+      else -> safeField {
+        @Suppress("DEPRECATION")
+        val types = display.hdrCapabilities?.supportedHdrTypes?.map { type ->
+          when (type) {
+            Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION -> "Dolby Vision"
+            Display.HdrCapabilities.HDR_TYPE_HDR10 -> "HDR10"
+            Display.HdrCapabilities.HDR_TYPE_HLG -> "HLG"
+            Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS -> "HDR10+"
+            else -> "HDR ($type)"
+          }
+        } ?: emptyList()
+        if (types.isNotEmpty()) fieldAvailable(types)
+        else fieldAvailable(listOf("None"))
+      }
+    }
+
+    val wideGamutField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.O ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 8 (API 26)+")
+      else -> safeField {
+        val supported = display?.isWideColorGamut ?: context.resources.configuration.isScreenWideColorGamut
+        fieldAvailable(supported)
+      }
+    }
+
+    val diagonalField = if (metrics.xdpi > 0f && metrics.ydpi > 0f) {
       val widthInches = metrics.widthPixels / metrics.xdpi.toDouble()
       val heightInches = metrics.heightPixels / metrics.ydpi.toDouble()
-      sqrt(widthInches.pow(2.0) + heightInches.pow(2.0))
+      fieldAvailable(sqrt(widthInches.pow(2.0) + heightInches.pow(2.0)))
     } else {
-      null
+      fieldStatus(STATUS_OEM_RESTRICTED, "Display physical DPI (xdpi/ydpi) unavailable")
     }
 
+    val densityField = if (metrics.densityDpi > 0) {
+      fieldAvailable(metrics.densityDpi)
+    } else {
+      fieldStatus(STATUS_COLLECTION_FAILED, "Display densityDpi unavailable")
+    }
+
+    val xdpiField = if (metrics.xdpi > 0f) fieldAvailable(metrics.xdpi.toDouble())
+    else fieldStatus(STATUS_OEM_RESTRICTED, "xdpi unavailable")
+
+    val ydpiField = if (metrics.ydpi > 0f) fieldAvailable(metrics.ydpi.toDouble())
+    else fieldStatus(STATUS_OEM_RESTRICTED, "ydpi unavailable")
+
     return mapOf(
-      "refreshRateHz" to refreshRateHz,
-      "supportedModes" to supportedModes,
-      "isHdr" to isHdr,
-      "hdrTypes" to hdrTypes,
-      "isWideColorGamut" to isWideColorGamut,
-      "densityDpi" to metrics.densityDpi,
-      "xdpi" to metrics.xdpi.toDouble(),
-      "ydpi" to metrics.ydpi.toDouble(),
-      "estimatedDiagonalInches" to diagonalInches
+      "refreshRateHz" to refreshRateField,
+      "supportedModes" to supportedModesField,
+      "isHdr" to isHdrField,
+      "hdrTypes" to hdrTypesField,
+      "isWideColorGamut" to wideGamutField,
+      "densityDpi" to densityField,
+      "xdpi" to xdpiField,
+      "ydpi" to ydpiField,
+      "estimatedDiagonalInches" to diagonalField
     )
+  }
+
+  private fun wifiStandardLabel(standard: Int): Map<String, Any?> {
+    return when (standard) {
+      ScanResult.WIFI_STANDARD_LEGACY -> fieldAvailable("Wi-Fi 1/2/3 (802.11a/b/g)")
+      ScanResult.WIFI_STANDARD_11N -> fieldAvailable("Wi-Fi 4 (802.11n)")
+      ScanResult.WIFI_STANDARD_11AC -> fieldAvailable("Wi-Fi 5 (802.11ac)")
+      ScanResult.WIFI_STANDARD_11AX -> fieldAvailable("Wi-Fi 6 / 6E (802.11ax)")
+      7 -> fieldAvailable("Wi-Fi 60 GHz (802.11ad)")
+      8 -> fieldAvailable("Wi-Fi 7 (802.11be)")
+      else -> fieldStatus(STATUS_OEM_RESTRICTED, "Wi-Fi standard reported Unknown ($standard)")
+    }
   }
 
   private fun collectNetwork(): Map<String, Any?> {
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-      ?: return emptyMap()
+    val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    val hasNetState = hasPermission(Manifest.permission.ACCESS_NETWORK_STATE)
+    val hasWifiState = hasPermission(Manifest.permission.ACCESS_WIFI_STATE)
+    val hasWifiHw = hasFeature(PackageManager.FEATURE_WIFI)
 
-    val activeNetwork = cm.activeNetwork
-    val linkProps = if (activeNetwork != null) cm.getLinkProperties(activeNetwork) else null
-    val caps = if (activeNetwork != null) cm.getNetworkCapabilities(activeNetwork) else null
+    if (cm == null || !hasNetState) {
+      val reason = if (cm == null) {
+        fieldStatus(STATUS_COLLECTION_FAILED, "ConnectivityManager unavailable")
+      } else {
+        fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires ACCESS_NETWORK_STATE permission")
+      }
+      return mapOf(
+        "interfaceName" to reason,
+        "mtu" to reason,
+        "dnsServers" to reason,
+        "ipv6Addresses" to reason,
+        "downstreamKbps" to reason,
+        "upstreamKbps" to reason,
+        "isMetered" to reason,
+        "isVpn" to reason,
+        "restrictBackgroundStatus" to reason,
+        "wifiStandard" to reason,
+        "wifiRssiDbm" to reason,
+        "wifiCapabilities" to reason
+      )
+    }
 
-    val dnsServers = linkProps?.dnsServers?.mapNotNull { it.hostAddress } ?: emptyList()
-    val ipv6Addresses = linkProps?.linkAddresses
-      ?.map { it.address }
-      ?.filter { it is java.net.Inet6Address && !it.isLoopbackAddress }
-      ?.mapNotNull { it.hostAddress }
-      ?: emptyList()
+    val activeNetwork = safeRaw { cm.activeNetwork }
+    val linkProps = activeNetwork?.let { safeRaw { cm.getLinkProperties(it) } }
+    val caps = activeNetwork?.let { safeRaw { cm.getNetworkCapabilities(it) } }
 
-    val mtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      linkProps?.mtu?.takeIf { it > 0 }
+    fun offlineValue(label: String): Map<String, Any?> = fieldAvailable(label)
+
+    val interfaceField = when {
+      activeNetwork == null -> offlineValue("None (Offline)")
+      linkProps?.interfaceName?.isNotBlank() == true -> fieldAvailable(linkProps.interfaceName!!)
+      else -> fieldStatus(STATUS_COLLECTION_FAILED, "LinkProperties interface name unavailable")
+    }
+
+    val mtuField = when {
+      activeNetwork == null -> offlineValue("None (Offline)")
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 10 (API 29)+")
+      linkProps == null -> fieldStatus(STATUS_COLLECTION_FAILED, "LinkProperties unavailable")
+      linkProps.mtu > 0 -> fieldAvailable(linkProps.mtu)
+      else -> fieldStatus(STATUS_OEM_RESTRICTED, "Interface MTU not reported")
+    }
+
+    val dnsField = when {
+      activeNetwork == null -> offlineValue("None (Offline)")
+      linkProps == null -> fieldStatus(STATUS_COLLECTION_FAILED, "LinkProperties unavailable")
+      else -> {
+        val list = linkProps.dnsServers.mapNotNull { it.hostAddress }
+        if (list.isNotEmpty()) fieldAvailable(list) else offlineValue("None configured")
+      }
+    }
+
+    val ipv6Field = when {
+      activeNetwork == null -> offlineValue("None (Offline)")
+      linkProps == null -> fieldStatus(STATUS_COLLECTION_FAILED, "LinkProperties unavailable")
+      else -> {
+        val list = linkProps.linkAddresses
+          .map { it.address }
+          .filter { it is java.net.Inet6Address && !it.isLoopbackAddress }
+          .mapNotNull { it.hostAddress }
+        if (list.isNotEmpty()) fieldAvailable(list) else offlineValue("None (IPv4-only link)")
+      }
+    }
+
+    val downstreamField = when {
+      activeNetwork == null -> offlineValue("None (Offline)")
+      caps != null && caps.linkDownstreamBandwidthKbps > 0 -> fieldAvailable(caps.linkDownstreamBandwidthKbps)
+      else -> fieldStatus(STATUS_OEM_RESTRICTED, "Link bandwidth estimate unavailable")
+    }
+
+    val upstreamField = when {
+      activeNetwork == null -> offlineValue("None (Offline)")
+      caps != null && caps.linkUpstreamBandwidthKbps > 0 -> fieldAvailable(caps.linkUpstreamBandwidthKbps)
+      else -> fieldStatus(STATUS_OEM_RESTRICTED, "Link bandwidth estimate unavailable")
+    }
+
+    val meteredField = when {
+      activeNetwork == null -> offlineValue("None (Offline)")
+      caps != null -> fieldAvailable(!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+      else -> fieldStatus(STATUS_COLLECTION_FAILED, "NetworkCapabilities unavailable")
+    }
+
+    val vpnField = when {
+      activeNetwork == null -> fieldAvailable(false)
+      caps != null -> fieldAvailable(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
+      else -> fieldStatus(STATUS_COLLECTION_FAILED, "NetworkCapabilities unavailable")
+    }
+
+    val dataSaverField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      safeField {
+        val status = when (cm.restrictBackgroundStatus) {
+          ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED -> "Disabled"
+          ConnectivityManager.RESTRICT_BACKGROUND_STATUS_WHITELISTED -> "Enabled (App Whitelisted)"
+          ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED -> "Enabled (Restricted)"
+          else -> "Unknown"
+        }
+        fieldAvailable(status)
+      }
+    } else {
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 7 (API 24)+")
+    }
+
+    val onWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    val wifiInfo: WifiInfo? = if (onWifi && hasWifiState) {
+      safeRaw {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          caps?.transportInfo as? WifiInfo ?: run {
+            @Suppress("DEPRECATION")
+            wifiManager?.connectionInfo
+          }
+        } else {
+          @Suppress("DEPRECATION")
+          wifiManager?.connectionInfo
+        }
+      }
     } else {
       null
     }
 
-    var wifiStandard: String? = null
-    var wifiRssi: Int? = null
-    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true && hasPermission(Manifest.permission.ACCESS_WIFI_STATE)) {
-      val wifiInfo: WifiInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        caps.transportInfo as? WifiInfo ?: run {
-          @Suppress("DEPRECATION")
-          (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
-        }
-      } else {
-        @Suppress("DEPRECATION")
-        (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
-      }
+    val wifiStandardField = when {
+      !hasWifiHw -> fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device has no Wi-Fi hardware")
+      !hasWifiState -> fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires ACCESS_WIFI_STATE permission")
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 11 (API 30)+")
+      !onWifi -> offlineValue("Inactive (Not connected to Wi-Fi)")
+      wifiInfo == null -> fieldStatus(STATUS_COLLECTION_FAILED, "WifiInfo unavailable")
+      else -> wifiStandardLabel(wifiInfo.wifiStandard)
+    }
 
-      if (wifiInfo != null) {
-        wifiRssi = wifiInfo.rssi.takeIf { it != -127 }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-          wifiStandard = when (wifiInfo.wifiStandard) {
-            1 -> "Wi-Fi 1/2/3 (Legacy)"
-            4 -> "Wi-Fi 4 (802.11n)"
-            5 -> "Wi-Fi 5 (802.11ac)"
-            6 -> "Wi-Fi 6 (802.11ax)"
-            7 -> "Wi-Fi 6E / 7 (802.11be)"
-            else -> null
-          }
+    val wifiRssiField = when {
+      !hasWifiHw -> fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device has no Wi-Fi hardware")
+      !hasWifiState -> fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires ACCESS_WIFI_STATE permission")
+      !onWifi -> offlineValue("Inactive (Not connected to Wi-Fi)")
+      wifiInfo == null -> fieldStatus(STATUS_COLLECTION_FAILED, "WifiInfo unavailable")
+      wifiInfo.rssi == -127 -> fieldStatus(STATUS_OEM_RESTRICTED, "Invalid RSSI (-127 dBm)")
+      else -> fieldAvailable(wifiInfo.rssi)
+    }
+
+    val wifiCapabilitiesField = when {
+      !hasWifiHw -> fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device has no Wi-Fi hardware")
+      !hasWifiState -> fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires ACCESS_WIFI_STATE permission")
+      wifiManager == null -> fieldStatus(STATUS_COLLECTION_FAILED, "WifiManager unavailable")
+      else -> safeField("Requires ACCESS_WIFI_STATE permission") {
+        val supported = mutableListOf("2.4 GHz")
+        if (wifiManager.is5GHzBandSupported) supported.add("5 GHz")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wifiManager.is6GHzBandSupported) {
+          supported.add("6 GHz")
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+          wifiManager.isWifiStandardSupported(ScanResult.WIFI_STANDARD_11AC)
+        ) {
+          supported.add("Wi-Fi 5")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+          wifiManager.isWifiStandardSupported(ScanResult.WIFI_STANDARD_11AX)
+        ) {
+          supported.add("Wi-Fi 6/6E")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+          wifiManager.isWifiStandardSupported(ScanResult.WIFI_STANDARD_11BE)
+        ) {
+          supported.add("Wi-Fi 7")
+        }
+        fieldAvailable(supported.joinToString(", "))
       }
     }
 
     return mapOf(
-      "interfaceName" to linkProps?.interfaceName,
-      "mtu" to mtu,
-      "dnsServers" to dnsServers,
-      "ipv6Addresses" to ipv6Addresses,
-      "downstreamKbps" to caps?.linkDownstreamBandwidthKbps?.takeIf { it > 0 },
-      "upstreamKbps" to caps?.linkUpstreamBandwidthKbps?.takeIf { it > 0 },
-      "isMetered" to caps?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) },
-      "isVpn" to caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
-      "wifiStandard" to wifiStandard,
-      "wifiRssiDbm" to wifiRssi
+      "interfaceName" to interfaceField,
+      "mtu" to mtuField,
+      "dnsServers" to dnsField,
+      "ipv6Addresses" to ipv6Field,
+      "downstreamKbps" to downstreamField,
+      "upstreamKbps" to upstreamField,
+      "isMetered" to meteredField,
+      "isVpn" to vpnField,
+      "restrictBackgroundStatus" to dataSaverField,
+      "wifiStandard" to wifiStandardField,
+      "wifiRssiDbm" to wifiRssiField,
+      "wifiCapabilities" to wifiCapabilitiesField
     )
   }
 
+  @SuppressLint("MissingPermission")
   private fun collectCellular(): Map<String, Any?> {
+    val hasTelephony = hasFeature(PackageManager.FEATURE_TELEPHONY)
     val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-      ?: return emptyMap()
+
+    if (!hasTelephony || tm == null) {
+      val status = if (!hasTelephony) {
+        fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device has no cellular telephony hardware")
+      } else {
+        fieldStatus(STATUS_COLLECTION_FAILED, "TelephonyManager unavailable")
+      }
+      return mapOf(
+        "activeModemCount" to status,
+        "voiceCapable" to status,
+        "smsCapable" to status,
+        "dataState" to status,
+        "isNetworkRoaming" to status,
+        "subscriptions" to status,
+        "signalDbm" to status,
+        "signalLevel" to status,
+        "servingCellType" to status,
+        "networkOperatorName" to status
+      )
+    }
 
     val hasPhoneState = hasPermission(Manifest.permission.READ_PHONE_STATE)
     val hasFineLocation = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
 
-    val modemCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      tm.activeModemCount
+    val modemCountField = safeField {
+      val count = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        tm.activeModemCount
+      } else {
+        @Suppress("DEPRECATION")
+        tm.phoneCount
+      }
+      fieldAvailable(count)
+    }
+
+    val voiceCapableField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+      safeField { fieldAvailable(tm.isVoiceCapable) }
     } else {
-      @Suppress("DEPRECATION")
-      tm.phoneCount
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 5.1 (API 22)+")
     }
 
-    val dataState = when (tm.dataState) {
-      TelephonyManager.DATA_CONNECTED -> "Connected"
-      TelephonyManager.DATA_CONNECTING -> "Connecting"
-      TelephonyManager.DATA_DISCONNECTED -> "Disconnected"
-      TelephonyManager.DATA_SUSPENDED -> "Suspended"
-      else -> "Unknown"
+    val smsCapableField = safeField { fieldAvailable(tm.isSmsCapable) }
+
+    val dataStateField = safeField("Requires READ_PHONE_STATE permission") {
+      val state = when (tm.dataState) {
+        TelephonyManager.DATA_CONNECTED -> "Connected"
+        TelephonyManager.DATA_CONNECTING -> "Connecting"
+        TelephonyManager.DATA_DISCONNECTED -> "Disconnected"
+        TelephonyManager.DATA_SUSPENDED -> "Suspended"
+        else -> "Unknown"
+      }
+      fieldAvailable(state)
     }
 
-    val subscriptions = mutableListOf<Map<String, Any?>>()
-    if (hasPhoneState) {
-      safeBlock {
+    val roamingField = safeField("Requires READ_PHONE_STATE permission") {
+      fieldAvailable(tm.isNetworkRoaming)
+    }
+
+    val operatorNameField = safeField {
+      val name = tm.networkOperatorName?.trim()
+      if (!name.isNullOrEmpty()) fieldAvailable(name)
+      else fieldAvailable("No registered carrier")
+    }
+
+    val subscriptionsField = if (!hasPhoneState) {
+      fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires READ_PHONE_STATE permission")
+    } else {
+      safeField("Requires READ_PHONE_STATE permission") {
         val subManager = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
-        @Suppress("MissingPermission")
         val list = subManager?.activeSubscriptionInfoList ?: emptyList()
-        for (info in list) {
-          subscriptions.add(
-            mapOf(
-              "slotIndex" to info.simSlotIndex,
-              "displayName" to info.displayName?.toString(),
-              "carrierName" to info.carrierName?.toString(),
-              "countryIso" to info.countryIso,
-              "isEmbedded" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.isEmbedded else null
-            )
+        val mapped = list.map { info ->
+          mapOf(
+            "slotIndex" to info.simSlotIndex,
+            "displayName" to info.displayName?.toString(),
+            "carrierName" to info.carrierName?.toString(),
+            "countryIso" to info.countryIso,
+            "isEmbedded" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.isEmbedded else null
           )
         }
+        fieldAvailable(mapped)
       }
     }
 
-    var signalDbm: Int? = null
-    var signalLevel: Int? = null
-    var servingCellType: String? = null
+    val signalLevelField = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 9 (API 28)+")
+    } else {
+      safeField {
+        val level = tm.signalStrength?.level
+        if (level != null && level >= 0) fieldAvailable(level)
+        else fieldAvailable("No signal / No SIM")
+      }
+    }
+
+    var signalDbmField: Map<String, Any?> = fieldStatus(
+      STATUS_PERMISSION_REQUIRED,
+      "Requires ACCESS_FINE_LOCATION permission"
+    )
+    var servingCellField: Map<String, Any?>
+
     if (hasFineLocation) {
-      safeBlock {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-          val sig = tm.signalStrength
-          signalLevel = sig?.level
-        }
-        @Suppress("MissingPermission")
+      val cellResult = safeField("Requires ACCESS_FINE_LOCATION permission") {
         val cells = tm.allCellInfo
         val registered = cells?.firstOrNull { it.isRegistered } ?: cells?.firstOrNull()
+        var type: String? = null
+        var dbm: Int? = null
         when (registered) {
           is CellInfoNr -> {
-            servingCellType = "5G NR"
+            type = "5G NR"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-              signalDbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
+              dbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
             }
           }
           is CellInfoLte -> {
-            servingCellType = "4G LTE"
-            signalDbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
+            type = "4G LTE"
+            dbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
+          }
+          is CellInfoTdscdma -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              type = "3G TD-SCDMA"
+              dbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
+            }
           }
           is CellInfoWcdma -> {
-            servingCellType = "3G WCDMA"
-            signalDbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
+            type = "3G WCDMA"
+            dbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
+          }
+          is CellInfoCdma -> {
+            type = "2G/3G CDMA"
+            dbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
           }
           is CellInfoGsm -> {
-            servingCellType = "2G GSM"
-            signalDbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
+            type = "2G GSM"
+            dbm = registered.cellSignalStrength.dbm.takeIf { it in -160..-20 }
           }
         }
+        fieldAvailable(mapOf("type" to type, "dbm" to dbm))
+      }
+
+      if (cellResult["status"] == STATUS_AVAILABLE) {
+        @Suppress("UNCHECKED_CAST")
+        val parsed = cellResult["value"] as? Map<String, Any?>
+        val cellType = parsed?.get("type") as? String
+        val dbm = parsed?.get("dbm") as? Int
+        servingCellField = if (cellType != null) {
+          fieldAvailable(cellType)
+        } else {
+          fieldAvailable("No registered serving cell")
+        }
+        signalDbmField = if (dbm != null) {
+          fieldAvailable(dbm)
+        } else {
+          fieldStatus(STATUS_OEM_RESTRICTED, "Serving cell dBm not reported (No SIM or OEM hidden)")
+        }
+      } else {
+        servingCellField = cellResult
+        signalDbmField = cellResult
+      }
+    } else {
+      // Fallback: TelephonyManager.dataNetworkType needs READ_PHONE_STATE instead of Fine Location.
+      servingCellField = if (hasPhoneState) {
+        safeField("Requires ACCESS_FINE_LOCATION or READ_PHONE_STATE") {
+          val netTypeLabel = when (tm.dataNetworkType) {
+            TelephonyManager.NETWORK_TYPE_NR -> "5G NR (Data)"
+            TelephonyManager.NETWORK_TYPE_LTE -> "4G LTE (Data)"
+            TelephonyManager.NETWORK_TYPE_HSPAP,
+            TelephonyManager.NETWORK_TYPE_HSPA,
+            TelephonyManager.NETWORK_TYPE_UMTS -> "3G (Data)"
+            TelephonyManager.NETWORK_TYPE_EDGE,
+            TelephonyManager.NETWORK_TYPE_GPRS -> "2G (Data)"
+            TelephonyManager.NETWORK_TYPE_UNKNOWN -> null
+            else -> "Type ${tm.dataNetworkType}"
+          }
+          if (netTypeLabel != null) fieldAvailable(netTypeLabel)
+          else fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires ACCESS_FINE_LOCATION for cell tower info")
+        }
+      } else {
+        fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires ACCESS_FINE_LOCATION (or READ_PHONE_STATE)")
       }
     }
 
     return mapOf(
-      "activeModemCount" to modemCount,
-      "isNetworkRoaming" to tm.isNetworkRoaming,
-      "dataState" to dataState,
-      "networkOperatorName" to tm.networkOperatorName?.takeIf { it.isNotBlank() },
-      "subscriptions" to subscriptions,
-      "signalDbm" to signalDbm,
-      "signalLevel" to signalLevel,
-      "servingCellType" to servingCellType,
-      "hasPhoneStatePermission" to hasPhoneState,
-      "hasFineLocationPermission" to hasFineLocation
+      "activeModemCount" to modemCountField,
+      "voiceCapable" to voiceCapableField,
+      "smsCapable" to smsCapableField,
+      "dataState" to dataStateField,
+      "isNetworkRoaming" to roamingField,
+      "networkOperatorName" to operatorNameField,
+      "subscriptions" to subscriptionsField,
+      "signalDbm" to signalDbmField,
+      "signalLevel" to signalLevelField,
+      "servingCellType" to servingCellField
     )
   }
 
   private fun collectSensors(): Map<String, Any?> {
     val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-      ?: return mapOf("totalCount" to 0, "sensors" to emptyList<Map<String, Any?>>())
+      ?: return mapOf(
+        "totalCount" to fieldStatus(STATUS_COLLECTION_FAILED, "SensorManager unavailable"),
+        "wakeUpCount" to fieldStatus(STATUS_COLLECTION_FAILED, "SensorManager unavailable"),
+        "sensors" to fieldStatus(STATUS_COLLECTION_FAILED, "SensorManager unavailable")
+      )
 
-    val list = sensorManager.getSensorList(Sensor.TYPE_ALL).map { s ->
+    val all = safeRaw { sensorManager.getSensorList(Sensor.TYPE_ALL) }
+      ?: return mapOf(
+        "totalCount" to fieldStatus(STATUS_COLLECTION_FAILED, "getSensorList failed"),
+        "wakeUpCount" to fieldStatus(STATUS_COLLECTION_FAILED, "getSensorList failed"),
+        "sensors" to fieldStatus(STATUS_COLLECTION_FAILED, "getSensorList failed")
+      )
+
+    val list = all.map { s ->
       mapOf(
         "name" to s.name,
         "vendor" to s.vendor,
@@ -550,20 +1313,34 @@ class DiagnoInspectorModule : Module() {
         "isWakeUp" to s.isWakeUpSensor
       )
     }
+    val wakeUpCount = all.count { it.isWakeUpSensor }
 
     return mapOf(
-      "totalCount" to list.size,
-      "sensors" to list
+      "totalCount" to fieldAvailable(list.size),
+      "wakeUpCount" to fieldAvailable(wakeUpCount),
+      "sensors" to fieldAvailable(list)
     )
   }
 
-  private fun collectCameras(): List<Map<String, Any?>> {
+  private fun collectCameras(): Map<String, Any?> {
+    val hasCamera = hasFeature(PackageManager.FEATURE_CAMERA_ANY)
+    if (!hasCamera) {
+      return mapOf(
+        "lenses" to fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device reports no camera hardware")
+      )
+    }
+
     val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-      ?: return emptyList()
+      ?: return mapOf(
+        "lenses" to fieldStatus(STATUS_COLLECTION_FAILED, "CameraManager unavailable")
+      )
 
     val cameras = mutableListOf<Map<String, Any?>>()
-    for (id in cameraManager.cameraIdList) {
-      safeBlock {
+    val ids = safeRaw { cameraManager.cameraIdList }
+      ?: return mapOf("lenses" to fieldStatus(STATUS_COLLECTION_FAILED, "cameraIdList query failed"))
+
+    for (id in ids) {
+      safeRaw {
         val chars = cameraManager.getCameraCharacteristics(id)
         val facing = when (chars.get(CameraCharacteristics.LENS_FACING)) {
           CameraCharacteristics.LENS_FACING_BACK -> "Back"
@@ -593,6 +1370,11 @@ class DiagnoInspectorModule : Module() {
         val supportsOis = oisModes?.any { it != CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_OFF } ?: false
         val capabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet() ?: emptySet()
         val supportsRaw = capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+        val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          chars.physicalCameraIds.sorted()
+        } else {
+          emptyList()
+        }
 
         cameras.add(
           mapOf(
@@ -600,52 +1382,101 @@ class DiagnoInspectorModule : Module() {
             "facing" to facing,
             "megapixels" to megapixels,
             "pixelArray" to pixelArray?.let { "${it.width}×${it.height}" },
-            "sensorSizeMm" to physicalSize?.let { "${String.format(java.util.Locale.US, "%.2f", it.width)}×${String.format(java.util.Locale.US, "%.2f", it.height)} mm" },
+            "sensorSizeMm" to physicalSize?.let {
+              "${String.format(Locale.US, "%.2f", it.width)}×${String.format(Locale.US, "%.2f", it.height)} mm"
+            },
             "focalLengthsMm" to focalLengths,
             "apertures" to apertures,
             "hardwareLevel" to hardwareLevel,
             "hasFlash" to hasFlash,
             "supportsOis" to supportsOis,
-            "supportsRaw" to supportsRaw
+            "supportsRaw" to supportsRaw,
+            "physicalCameraCount" to physicalIds.size
           )
         )
       }
     }
-    return cameras
+
+    return mapOf(
+      "lenses" to if (cameras.isNotEmpty()) {
+        fieldAvailable(cameras)
+      } else {
+        fieldStatus(STATUS_OEM_RESTRICTED, "No Camera2 lens IDs exposed to standard apps")
+      }
+    )
   }
 
   private fun collectMultimedia(): Map<String, Any?> {
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    val outputs = mutableListOf<String>()
-    val inputs = mutableListOf<String>()
+    val hasAudioOut = hasFeature(PackageManager.FEATURE_AUDIO_OUTPUT)
+    val hasMic = hasFeature(PackageManager.FEATURE_MICROPHONE)
 
-    if (audioManager != null) {
-      for (dev in audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
-        outputs.add("${audioDeviceTypeName(dev.type)} (${dev.productName})")
-      }
-      for (dev in audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
-        inputs.add("${audioDeviceTypeName(dev.type)} (${dev.productName})")
-      }
-    }
-
-    val ringerMode = audioManager?.ringerMode?.let {
-      when (it) {
-        AudioManager.RINGER_MODE_NORMAL -> "Normal"
-        AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
-        AudioManager.RINGER_MODE_SILENT -> "Silent"
-        else -> "Unknown"
+    val outputsField = when {
+      !hasAudioOut -> fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "No audio output hardware declared")
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.M -> fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 6 (API 23)+")
+      audioManager == null -> fieldStatus(STATUS_COLLECTION_FAILED, "AudioManager unavailable")
+      else -> safeField {
+        val list = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+          .map { "${audioDeviceTypeName(it.type)} (${it.productName})" }
+          .distinct()
+        fieldAvailable(list)
       }
     }
 
-    val mediaVolPct = audioManager?.let {
-      val max = it.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-      if (max > 0) ((it.getStreamVolume(AudioManager.STREAM_MUSIC).toDouble() / max) * 100).roundToInt() else null
+    val inputsField = when {
+      !hasMic -> fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "No microphone hardware declared")
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.M -> fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 6 (API 23)+")
+      audioManager == null -> fieldStatus(STATUS_COLLECTION_FAILED, "AudioManager unavailable")
+      else -> safeField {
+        val list = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+          .map { "${audioDeviceTypeName(it.type)} (${it.productName})" }
+          .distinct()
+        fieldAvailable(list)
+      }
     }
 
-    var hwDecoderCount = 0
-    var hwEncoderCount = 0
-    val keyCodecs = mutableSetOf<String>()
-    safeBlock {
+    val ringerField = if (audioManager == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "AudioManager unavailable")
+    } else {
+      safeField {
+        val mode = when (audioManager.ringerMode) {
+          AudioManager.RINGER_MODE_NORMAL -> "Normal"
+          AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
+          AudioManager.RINGER_MODE_SILENT -> "Silent"
+          else -> "Unknown"
+        }
+        fieldAvailable(mode)
+      }
+    }
+
+    val mediaVolField = if (audioManager == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "AudioManager unavailable")
+    } else {
+      safeField {
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (max > 0) fieldAvailable(((audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toDouble() / max) * 100).roundToInt())
+        else fieldStatus(STATUS_OEM_RESTRICTED, "Stream max volume reported zero")
+      }
+    }
+
+    val outputSampleRateField = if (audioManager == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "AudioManager unavailable")
+    } else {
+      safeField {
+        val rate = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+        val frames = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull()
+        when {
+          rate != null && frames != null -> fieldAvailable("$rate Hz / $frames frames per buffer")
+          rate != null -> fieldAvailable("$rate Hz")
+          else -> fieldStatus(STATUS_OEM_RESTRICTED, "Audio HAL output rate omitted")
+        }
+      }
+    }
+
+    val codecsField = safeField {
+      var hwDecoderCount = 0
+      var hwEncoderCount = 0
+      val keyCodecs = mutableSetOf<String>()
       val list = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
       for (info in list) {
         val isHardware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -665,19 +1496,28 @@ class DiagnoInspectorModule : Module() {
           }
         }
       }
+      fieldAvailable(
+        mapOf(
+          "hardwareDecoderCount" to hwDecoderCount,
+          "hardwareEncoderCount" to hwEncoderCount,
+          "hardwareVideoCodecs" to keyCodecs.sorted()
+        )
+      )
     }
 
-    var widevineLevel: String? = null
-    var widevineVendor: String? = null
-    var widevineVersion: String? = null
-    safeBlock {
-      val widevineUuid = UUID(-0x121074568629b532L, -0x5c37d8232ae2de13L)
-      if (MediaDrm.isCryptoSchemeSupported(widevineUuid)) {
+    val widevineUuid = UUID(-0x121074568629b532L, -0x5c37d8232ae2de13L)
+    var widevineLevelField: Map<String, Any?> = fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Widevine DRM scheme unsupported")
+    var widevineVendorField: Map<String, Any?> = widevineLevelField
+    var widevineVersionField: Map<String, Any?> = widevineLevelField
+
+    if (safeRaw { MediaDrm.isCryptoSchemeSupported(widevineUuid) } == true) {
+      val drmResult = safeField {
         val drm = MediaDrm(widevineUuid)
         try {
-          widevineLevel = drm.getPropertyString("securityLevel")
-          widevineVendor = drm.getPropertyString(MediaDrm.PROPERTY_VENDOR)
-          widevineVersion = drm.getPropertyString(MediaDrm.PROPERTY_VERSION)
+          val level = drm.getPropertyString("securityLevel")?.takeIf { it.isNotBlank() }
+          val vendor = drm.getPropertyString(MediaDrm.PROPERTY_VENDOR)?.takeIf { it.isNotBlank() }
+          val version = drm.getPropertyString(MediaDrm.PROPERTY_VERSION)?.takeIf { it.isNotBlank() }
+          fieldAvailable(mapOf("level" to level, "vendor" to vendor, "version" to version))
         } finally {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             drm.close()
@@ -687,19 +1527,33 @@ class DiagnoInspectorModule : Module() {
           }
         }
       }
+
+      if (drmResult["status"] == STATUS_AVAILABLE) {
+        @Suppress("UNCHECKED_CAST")
+        val info = drmResult["value"] as? Map<String, Any?>
+        val lvl = info?.get("level") as? String
+        val vendor = info?.get("vendor") as? String
+        val ver = info?.get("version") as? String
+        widevineLevelField = if (lvl != null) fieldAvailable(lvl) else fieldStatus(STATUS_OEM_RESTRICTED, "Security level omitted")
+        widevineVendorField = if (vendor != null) fieldAvailable(vendor) else fieldStatus(STATUS_OEM_RESTRICTED, "Vendor omitted")
+        widevineVersionField = if (ver != null) fieldAvailable(ver) else fieldStatus(STATUS_OEM_RESTRICTED, "Version omitted")
+      } else {
+        widevineLevelField = drmResult
+        widevineVendorField = drmResult
+        widevineVersionField = drmResult
+      }
     }
 
     return mapOf(
-      "audioOutputs" to outputs.distinct(),
-      "audioInputs" to inputs.distinct(),
-      "ringerMode" to ringerMode,
-      "mediaVolumePercent" to mediaVolPct,
-      "hardwareDecoderCount" to hwDecoderCount,
-      "hardwareEncoderCount" to hwEncoderCount,
-      "hardwareVideoCodecs" to keyCodecs.sorted(),
-      "widevineSecurityLevel" to widevineLevel,
-      "widevineVendor" to widevineVendor,
-      "widevineVersion" to widevineVersion
+      "audioOutputs" to outputsField,
+      "audioInputs" to inputsField,
+      "ringerMode" to ringerField,
+      "mediaVolumePercent" to mediaVolField,
+      "audioOutputTiming" to outputSampleRateField,
+      "codecs" to codecsField,
+      "widevineSecurityLevel" to widevineLevelField,
+      "widevineVendor" to widevineVendorField,
+      "widevineVersion" to widevineVersionField
     )
   }
 
@@ -722,28 +1576,53 @@ class DiagnoInspectorModule : Module() {
     val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
 
-    val encryptionStatus = dpm?.storageEncryptionStatus?.let {
-      when (it) {
-        DevicePolicyManager.ENCRYPTION_STATUS_ACTIVE -> "Active"
-        DevicePolicyManager.ENCRYPTION_STATUS_ACTIVE_DEFAULT_KEY -> "Active (Default Key)"
-        DevicePolicyManager.ENCRYPTION_STATUS_ACTIVE_PER_USER -> "Active (Per-User / FBE)"
-        DevicePolicyManager.ENCRYPTION_STATUS_INACTIVE -> "Inactive"
-        DevicePolicyManager.ENCRYPTION_STATUS_UNSUPPORTED -> "Unsupported"
-        else -> "Unknown"
+    val secureField = when {
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.M ->
+        fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 6 (API 23)+")
+      keyguard == null ->
+        fieldStatus(STATUS_COLLECTION_FAILED, "KeyguardManager unavailable")
+      else -> safeField { fieldAvailable(keyguard.isDeviceSecure) }
+    }
+
+    val lockedField = if (keyguard == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "KeyguardManager unavailable")
+    } else {
+      safeField { fieldAvailable(keyguard.isKeyguardLocked) }
+    }
+
+    val encryptionField = if (dpm == null) {
+      fieldStatus(STATUS_COLLECTION_FAILED, "DevicePolicyManager unavailable")
+    } else {
+      safeField {
+        @Suppress("DEPRECATION")
+        val status = when (dpm.storageEncryptionStatus) {
+          DevicePolicyManager.ENCRYPTION_STATUS_ACTIVE -> "Active"
+          DevicePolicyManager.ENCRYPTION_STATUS_ACTIVE_DEFAULT_KEY -> "Active (Default Key)"
+          DevicePolicyManager.ENCRYPTION_STATUS_ACTIVE_PER_USER -> "Active (Per-User / FBE)"
+          DevicePolicyManager.ENCRYPTION_STATUS_INACTIVE -> "Inactive"
+          DevicePolicyManager.ENCRYPTION_STATUS_UNSUPPORTED -> null
+          else -> null
+        }
+        when {
+          status != null -> fieldAvailable(status)
+          Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+            fieldStatus(STATUS_OEM_RESTRICTED, "API deprecated on Android 13+; see File-based encryption flag")
+          else -> fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Encryption status unsupported")
+        }
       }
     }
 
-    val strongBoxSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+    val strongBoxField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      fieldAvailable(hasFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE))
     } else {
-      false
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 9 (API 28)+")
     }
 
     return mapOf(
-      "isDeviceSecure" to keyguard?.isDeviceSecure,
-      "isKeyguardLocked" to keyguard?.isKeyguardLocked,
-      "storageEncryptionStatus" to encryptionStatus,
-      "hasStrongBoxKeystore" to strongBoxSupported
+      "isDeviceSecure" to secureField,
+      "isKeyguardLocked" to lockedField,
+      "storageEncryptionStatus" to encryptionField,
+      "hasStrongBoxKeystore" to strongBoxField
     )
   }
 
@@ -756,7 +1635,7 @@ class DiagnoInspectorModule : Module() {
       PackageManager.GET_SIGNATURES
     }
 
-    val pkgInfo: PackageInfo? = safeBlock {
+    val pkgInfo: PackageInfo? = safeRaw {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
       } else {
@@ -765,57 +1644,98 @@ class DiagnoInspectorModule : Module() {
       }
     }
 
-    val installer = safeBlock {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+    val installerField = safeField {
+      val installer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         pm.getInstallSourceInfo(context.packageName).installingPackageName
       } else {
         @Suppress("DEPRECATION")
         pm.getInstallerPackageName(context.packageName)
       }
+      if (!installer.isNullOrBlank()) fieldAvailable(installer)
+      else fieldAvailable("Direct / Sideloaded (No store installer)")
     }
 
-    val certSha256 = safeBlock {
+    val certField = safeField {
+      @Suppress("DEPRECATION")
       val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         pkgInfo?.signingInfo?.apkContentsSigners
       } else {
-        @Suppress("DEPRECATION")
         pkgInfo?.signatures
       }
-      val first = signatures?.firstOrNull() ?: return@safeBlock null
-      val digest = MessageDigest.getInstance("SHA-256").digest(first.toByteArray())
-      digest.joinToString(":") { "%02X".format(it) }
+      val first = signatures?.firstOrNull()
+      if (first == null) {
+        fieldStatus(STATUS_COLLECTION_FAILED, "Package signing certificate unavailable")
+      } else {
+        val digest = MessageDigest.getInstance("SHA-256").digest(first.toByteArray())
+        fieldAvailable(digest.joinToString(":") { "%02X".format(it) })
+      }
+    }
+
+    val minSdkField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      fieldAvailable(context.applicationInfo.minSdkVersion)
+    } else {
+      fieldStatus(STATUS_UNSUPPORTED_API, "Requires Android 7 (API 24)+")
     }
 
     return mapOf(
-      "targetSdkVersion" to context.applicationInfo.targetSdkVersion,
-      "minSdkVersion" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) context.applicationInfo.minSdkVersion else null,
-      "installerPackage" to installer,
-      "signingCertSha256" to certSha256
+      "targetSdkVersion" to fieldAvailable(context.applicationInfo.targetSdkVersion),
+      "minSdkVersion" to minSdkField,
+      "installerPackage" to installerField,
+      "signingCertSha256" to certField,
+      "isSafeModeBoot" to fieldAvailable(pm.isSafeMode)
     )
   }
 
   private fun collectHardwarePeripherals(): Map<String, Any?> {
+    val hasUsbHost = hasFeature(PackageManager.FEATURE_USB_HOST)
     val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
-    val usbDevices = safeBlock {
-      usbManager?.deviceList?.values?.map { dev ->
-        val label = listOfNotNull(dev.manufacturerName, dev.productName).joinToString(" ").trim()
-        val hexId = String.format(java.util.Locale.US, "%04X:%04X", dev.vendorId, dev.productId)
-        if (label.isNotEmpty()) "$label ($hexId)" else "USB Device ($hexId)"
+    val usbField = when {
+      !hasUsbHost -> fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device does not support USB Host (OTG)")
+      usbManager == null -> fieldStatus(STATUS_COLLECTION_FAILED, "UsbManager unavailable")
+      else -> safeField {
+        val devices = usbManager.deviceList.values.map { dev ->
+          val label = listOfNotNull(dev.manufacturerName, dev.productName).joinToString(" ").trim()
+          val hexId = String.format(Locale.US, "%04X:%04X", dev.vendorId, dev.productId)
+          if (label.isNotEmpty()) "$label ($hexId)" else "USB Device ($hexId)"
+        }
+        fieldAvailable(devices)
       }
-    } ?: emptyList()
+    }
 
-    val nfcAdapter = safeBlock { NfcAdapter.getDefaultAdapter(context) }
-    val bluetoothAdapter = safeBlock {
+    val nfcAdapter = safeRaw { NfcAdapter.getDefaultAdapter(context) }
+    val hasNfcHw = nfcAdapter != null || hasFeature(PackageManager.FEATURE_NFC)
+    val nfcEnabledField = when {
+      !hasNfcHw || nfcAdapter == null ->
+        fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device has no NFC adapter")
+      else -> safeField { fieldAvailable(nfcAdapter.isEnabled) }
+    }
+
+    val hasBtHw = hasFeature(PackageManager.FEATURE_BLUETOOTH)
+    val bluetoothAdapter = safeRaw {
       (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    }
+    val btEnabledField = when {
+      !hasBtHw || bluetoothAdapter == null ->
+        fieldStatus(STATUS_UNSUPPORTED_HARDWARE, "Device has no Bluetooth adapter")
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        !hasPermission(Manifest.permission.BLUETOOTH_CONNECT) ->
+        fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires BLUETOOTH_CONNECT (Nearby Devices) permission")
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+        !hasPermission(Manifest.permission.BLUETOOTH) ->
+        fieldStatus(STATUS_PERMISSION_REQUIRED, "Requires BLUETOOTH permission")
+      else -> safeField("Requires BLUETOOTH_CONNECT permission") {
+        @SuppressLint("MissingPermission")
+        val enabled = bluetoothAdapter.isEnabled
+        fieldAvailable(enabled)
+      }
     }
 
     return mapOf(
-      "usbDeviceCount" to usbDevices.size,
-      "usbDevices" to usbDevices,
-      "nfcPresent" to (nfcAdapter != null),
-      "nfcEnabled" to nfcAdapter?.isEnabled,
-      "bluetoothPresent" to (bluetoothAdapter != null),
-      "bluetoothEnabled" to safeBlock { bluetoothAdapter?.isEnabled }
+      "usbDevices" to usbField,
+      "nfcPresent" to fieldAvailable(hasNfcHw),
+      "nfcEnabled" to nfcEnabledField,
+      "bluetoothPresent" to fieldAvailable(hasBtHw || bluetoothAdapter != null),
+      "bluetoothEnabled" to btEnabledField
     )
   }
 }

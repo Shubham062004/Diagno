@@ -1,28 +1,30 @@
 import { Platform } from 'react-native';
 import { GLView } from 'expo-gl';
+import { getErrorMessage } from './formatters';
 
 const GL_PROBE_TIMEOUT_MS = 2500;
 
 /**
  * Probes native OpenGL ES GPU renderer information using a headless EXGL context.
- * Works inside Expo Go on Android/iOS; safely returns null if unsupported or remote debugging is active.
+ * Works inside Expo Go on Android/iOS; safely returns error metadata if probe fails or times out.
  */
 export async function inspectGpuInfo() {
   if (Platform.OS === 'web') {
-    return null;
+    return { error: 'OpenGL ES hardware probe unsupported on Web' };
   }
 
   let gl = null;
   try {
     const createPromise = GLView.createContextAsync();
     const timeoutPromise = new Promise((resolve) =>
-      setTimeout(() => resolve(null), GL_PROBE_TIMEOUT_MS)
+      setTimeout(() => resolve({ __timedOut: true }), GL_PROBE_TIMEOUT_MS)
     );
 
-    gl = await Promise.race([createPromise, timeoutPromise]);
-    if (!gl) {
-      return null;
+    const result = await Promise.race([createPromise, timeoutPromise]);
+    if (!result || result.__timedOut) {
+      return { error: 'OpenGL context creation timed out' };
     }
+    gl = result;
 
     const safeParam = (pname) => {
       try {
@@ -41,7 +43,7 @@ export async function inspectGpuInfo() {
     };
   } catch (error) {
     console.warn('Unable to inspect GPU info via expo-gl.', error);
-    return null;
+    return { error: getErrorMessage(error) };
   } finally {
     if (gl) {
       try {
